@@ -819,6 +819,18 @@ public:
         // a wall or a parked car never absorbs a passer-by) are merged into one box, their points pooled. A piece
         // carrying a dynamic class other than the track's own is never absorbed.
         fragment_merge_margin_ = declare_parameter<double>("track_fragment_merge_margin", -1.0);
+        // TRACK-LEVEL FRAGMENT MERGE (track_fragment_merge, default off). A car seen in pieces can hold two live tracks: the
+        // piece the old track did not match spawns a new one next to it ("matched_other": 23% of the vehicle spawns on the
+        // Marina di Pisa street). After association/update, a pair of live tracks A (older: more hits) and B is merged
+        // when, for track_fragment_merge_ticks consecutive ticks, all of these hold (rigid-body tests only, no per-class
+        // threshold): (1) their KF velocities agree within the association's own velocity gate for A
+        // (track_max_veldir_error_confirmed / _unconfirmed, same vel_diff + direction error as velocityDirectionError());
+        // (2) B's centre lies inside A's box grown along A's long axis to A's remembered extent (trackExtent(),
+        // track_jitter_extent_memory): the missing part of A may be on either side; (3) the union of the two footprints,
+        // measured along A's own axes, is no longer than trackExtent(A) + the jitter allowance (track_jitter_footprint_scale);
+        // (4) no conflicting semantic class. B is then absorbed: A keeps its id, adds B's hits and class votes, B is deleted.
+        track_fragment_merge_ = declare_parameter<bool>("track_fragment_merge", false);
+        track_fragment_merge_ticks_ = declare_parameter<int>("track_fragment_merge_ticks", 2);
         // DISPLACEMENT-CONFIRMED SPEED (track_motion_consistency_window [s], < 0 = off). The KF speed of a static
         // object seen in part from a moving robot settles at a few tenths of m/s (its centre wanders), enough to pass
         // track_dynamic_speed_thresh; a mover's observed centre actually covers its speed x time. A tick counts as
@@ -2873,6 +2885,8 @@ private:
             tracks_.emplace(tr.id, std::move(tr));
         }
 
+        if (track_fragment_merge_) mergeTrackFragments(matched_ids);   // see track_fragment_merge's own comment
+
         for (auto it = tracks_.begin(); it != tracks_.end();) {
             // Classified (whitelisted) tracks get more coasting patience — see max_missed_classified_'s own
             // comment (v1 parity: maxMissedFramesYolo_ vs maxMissedFrames_).
@@ -3272,6 +3286,87 @@ private:
             tr.extent_hist.pop_front();
     }
     double fragment_merge_margin_{-1.0};
+    bool track_fragment_merge_{false};
+    int track_fragment_merge_ticks_{2};
+    std::map<std::pair<int, int>, int> merge_hold_;   // (A id, B id) -> consecutive ticks the merge conditions held
+    std::vector<double> merge_cost_ms_;               // per-tick cost of the merge step, reported every 50 ticks
+    int merge_count_window_ = 0;
+    long merge_count_total_ = 0;
+    // Track-level fragment merge (track_fragment_merge): see the parameter's own comment. Returns the merges done.
+    int mergeTrackFragments(std::set<int>& matched_ids) {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::map<std::pair<int, int>, int> hold;
+        std::set<int> gone;
+        int merged = 0;
+        // A = older one: more hits, ties broken by the lower (older) id
+        auto older = [](const Track& x, const Track& y) { return x.hits != y.hits ? x.hits > y.hits : x.id < y.id; };
+        std::vector<int> ids;
+        for (const auto& kv : tracks_) if (!kv.second.retired) ids.push_back(kv.first);
+        for (size_t i = 0; i < ids.size(); ++i) for (size_t j = i + 1; j < ids.size(); ++j) {
+            Track* A = &tracks_.at(ids[i]); Track* B = &tracks_.at(ids[j]);
+            if (!older(*A, *B)) std::swap(A, B);
+            if (!A->best_class.empty() && !B->best_class.empty() && A->best_class != B->best_class) continue;
+            // (1) velocity agreement, the association's own measure and gate
+            const Eigen::Vector3d va = A->kf.vel(), vb = B->kf.vel();
+            const double sa = planarSpeed(va), sb = planarSpeed(vb);
+            double verr = std::hypot(va.x() - vb.x(), va.y() - vb.y());
+            if (sa >= stationary_speed_thresh_ && sb >= stationary_speed_thresh_)
+                verr += 1.0 - std::max(-1.0, std::min(1.0, (va.x() * vb.x() + va.y() * vb.y()) / std::max(sa * sb, 1e-6)));
+            if (verr > (A->confirmed ? max_veldir_error_confirmed_ : max_veldir_error_unconfirmed_)) continue;
+            // (2) B's centre inside A's box grown to A's remembered extent, in A's own frame (u = long axis)
+            const double ext = trackExtent(*A);
+            const double jitter = jitter_fp_scale_ > 0.0 ? jitter_fp_scale_ * 0.5 * ext : 0.0;
+            const double yaw = yawOf(A->orientation) + (A->size.y > A->size.x ? M_PI / 2 : 0.0);
+            const double cu = std::cos(yaw), su = std::sin(yaw);
+            const Eigen::Vector3d pa = A->kf.pos(), pb = B->kf.pos();
+            const double du = (pb.x() - pa.x()) * cu + (pb.y() - pa.y()) * su;
+            const double dv = -(pb.x() - pa.x()) * su + (pb.y() - pa.y()) * cu;
+            const double la = std::max(A->size.x, A->size.y), wa = std::min(A->size.x, A->size.y);
+            if (std::abs(du) > 0.5 * la + std::max(0.0, ext - la) || std::abs(dv) > 0.5 * wa) continue;
+            // (3) union of the two footprints along A's axes no longer than A's extent + jitter
+            const double yb = yawOf(B->orientation), cb = std::cos(yb - yaw), sbb = std::sin(yb - yaw);
+            const double hbu = 0.5 * (std::abs(cb) * B->size.x + std::abs(sbb) * B->size.y);
+            const double hbv = 0.5 * (std::abs(sbb) * B->size.x + std::abs(cb) * B->size.y);
+            const double union_u = std::max(0.5 * la, du + hbu) - std::min(-0.5 * la, du - hbu);
+            const double union_v = std::max(0.5 * wa, dv + hbv) - std::min(-0.5 * wa, dv - hbv);
+            if (std::max(union_u, union_v) > ext + jitter) continue;
+            const auto key = std::make_pair(A->id, B->id);
+            const auto prev = merge_hold_.find(key);
+            hold[key] = (prev != merge_hold_.end() ? prev->second : 0) + 1;
+        }
+        for (const auto& [key, n] : hold) {
+            if (n < track_fragment_merge_ticks_ || gone.count(key.first) || gone.count(key.second)) continue;
+            auto ia = tracks_.find(key.first), ib = tracks_.find(key.second);
+            if (ia == tracks_.end() || ib == tracks_.end()) continue;
+            Track& A = ia->second; const Track& B = ib->second;
+            A.hits += B.hits;
+            for (const auto& [c, v] : B.class_votes) A.class_votes[c] += v;
+            for (const auto& [c, v] : A.class_votes)
+                if (A.best_class.empty() || v > A.class_votes[A.best_class]) A.best_class = c;
+            A.confirmed = A.confirmed || B.confirmed;
+            A.missed_in_a_row = std::min(A.missed_in_a_row, B.missed_in_a_row);
+            if (matched_ids.erase(B.id)) matched_ids.insert(A.id);
+            if (debug_lifecycle_)
+                RCLCPP_INFO(get_logger(), "[lifecycle] fragment merge: #%d absorbed into #%d (hits %d, cls='%s')", B.id, A.id,
+                            A.hits, A.best_class.c_str());
+            gone.insert(B.id);
+            tracks_.erase(ib);
+            ++merged;
+        }
+        merge_hold_.clear();
+        for (const auto& [key, n] : hold) if (!gone.count(key.first) && !gone.count(key.second)) merge_hold_[key] = n;
+        merge_cost_ms_.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        merge_count_window_ += merged; merge_count_total_ += merged;
+        if (merge_cost_ms_.size() >= 50) {
+            std::vector<double> c = merge_cost_ms_;
+            std::nth_element(c.begin(), c.begin() + c.size() / 2, c.end());
+            RCLCPP_INFO(get_logger(), "track fragment merge: %d merges in the last %zu ticks (total %ld), cost median %.3f max %.3f ms",
+                        merge_count_window_, merge_cost_ms_.size(), merge_count_total_, c[c.size() / 2],
+                        *std::max_element(merge_cost_ms_.begin(), merge_cost_ms_.end()));
+            merge_cost_ms_.clear(); merge_count_window_ = 0;
+        }
+        return merged;
+    }
     double motion_cons_window_{-1.0}, motion_cons_ratio_{0.5};
     double inherit_motion_dist_{-1.0}, inherit_motion_age_{1.0};
     std::deque<Grave> graves_;
