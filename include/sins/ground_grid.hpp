@@ -72,6 +72,22 @@ public:
         std::stable_sort(order_.begin(), order_.end(), [](const auto& a, const auto& b) {
             return a.first * a.first + a.second * a.second < b.first * b.first + b.second * b.second;
         });
+        // fast path: per window offset, its in-window neighbours sorted by distance from the robot (stable on the
+        // reference scan order a=-1..1, b=-1..1), so the first already-set one is the reference's parent (same tie-break)
+        nbr_.resize(order_.size());
+        for (size_t o = 0; o < order_.size(); ++o) {
+            const int di = order_[o].first, dj = order_[o].second;
+            auto& L = nbr_[o];
+            for (int a = -1; a <= 1; ++a)
+                for (int b = -1; b <= 1; ++b) {
+                    if (!a && !b) continue;
+                    const int ni = di + a, nj = dj + b;
+                    if (std::abs(ni) > R_ || std::abs(nj) > R_) continue;
+                    L.emplace_back(ni, nj);
+                }
+            std::stable_sort(L.begin(), L.end(), [](const auto& x, const auto& y) {
+                return x.first * x.first + x.second * x.second < y.first * y.first + y.second * y.second; });
+        }
         gmax_ = std::tan(p_.max_grad_deg * M_PI / 180.0);
         h_.assign(static_cast<size_t>(W_) * W_, std::numeric_limits<double>::quiet_NaN());
         g_.assign(static_cast<size_t>(W_) * W_, Eigen::Vector2d::Zero());
@@ -164,7 +180,8 @@ private:
         Eigen::Vector2d g0 = Eigen::Vector2d::Zero();
         if (nz.z() > 0.5) g0 = Eigen::Vector2d(-nz.x() / nz.z(), -nz.y() / nz.z());
         const int nr = static_cast<int>(std::ceil(p_.robot_radius / c));
-        for (const auto& o : order_) {
+        for (size_t oi = 0; oi < order_.size(); ++oi) {
+            const auto& o = order_[oi];
             const int di = o.first, dj = o.second;
             const size_t k = idx(di, dj);
             const Eigen::Vector2d centre((static_cast<double>(ci_ + di) + 0.5) * c, (static_cast<double>(cj_ + dj) + 0.5) * c);
@@ -180,6 +197,10 @@ private:
             // parent: the already-set neighbour closest to the robot
             int pi = 0, pj = 0;
             int best = std::numeric_limits<int>::max();
+            if (flat) {
+                for (const auto& nb : nbr_[oi])
+                    if (!std::isnan(h_[idx(nb.first, nb.second)])) { pi = nb.first; pj = nb.second; best = 0; break; }
+            } else {
             for (int a = -1; a <= 1; ++a)
                 for (int b = -1; b <= 1; ++b) {
                     if (!a && !b) continue;
@@ -189,6 +210,7 @@ private:
                     const int d2 = ni * ni + nj * nj;
                     if (d2 < best) { best = d2; pi = ni; pj = nj; }
                 }
+            }
             if (best == std::numeric_limits<int>::max()) continue;
             const size_t kp = idx(pi, pj);
             const Eigen::Vector2d step(static_cast<double>(di - pi) * c, static_cast<double>(dj - pj) * c);
@@ -268,7 +290,8 @@ private:
     // the median of those within band above it.
     bool surface(const Eigen::Vector3d* pts, size_t npts, double lo, const Eigen::Vector2d& g, double& z) const {
         if (npts == 0) return false;
-        std::vector<double> v;
+        std::vector<double>& v = surf_buf_;
+        v.clear();
         v.reserve(npts);
         for (size_t u = 0; u < npts; ++u) {
             const Eigen::Vector3d& q = pts[u];
@@ -287,14 +310,20 @@ private:
     int R_{0}, W_{0};
     double gmax_{0.0};
     std::vector<std::pair<int, int>> order_;
+    std::vector<std::vector<std::pair<int, int>>> nbr_;
     std::vector<double> h_;
     std::vector<Eigen::Vector2d> g_;
     int64_t ci_{0}, cj_{0};
     bool valid_{false};
-    std::map<std::pair<int64_t, int64_t>, std::pair<double, double>> mem_;
+    // (1/12 night) hash map instead of std::map: ~130k lookups per KITTI scan (empty far cells); same contents, same
+    // results (the only iteration is the age/distance prune, order-independent)
+    struct CellHash { size_t operator()(const std::pair<int64_t, int64_t>& k) const noexcept {
+        return std::hash<int64_t>()(k.first * 73856093LL) ^ std::hash<int64_t>()(k.second * 19349663LL); } };
+    std::unordered_map<std::pair<int64_t, int64_t>, std::pair<double, double>, CellHash> mem_;
     std::unordered_map<std::string, std::pair<double, std::vector<Eigen::Vector3d>>> cams_;
     mutable std::mutex m_;
     std::vector<Eigen::Vector3d> flat_;
+    mutable std::vector<double> surf_buf_;
     size_t verify_scans_{0}, verify_diff_cells_{0};
     std::array<double, 3> last_ms_{0, 0, 0};
     size_t last_mem_{0};
