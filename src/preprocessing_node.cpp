@@ -314,6 +314,9 @@ public:
         // over budget, the next leaf is scaled by sqrt(points / budget) (a surface sampled on a grid keeps ~1/leaf^2 points),
         // at least +10%, so the budget is met in 1-2 passes instead of up to ~7 (each pass re-filters the whole cloud).
         downsample_leaf_jump_ = this->declare_parameter("downsample_leaf_jump", false);
+        // (1/12/2026, KITTI real-time) default false = no extra log. true: per-pass wall time of the LiDAR callback and
+        // the share of scans over the point budget (and voxel passes), median of every 50 scans. Log only.
+        preproc_pass_timing_ = this->declare_parameter("preproc_pass_timing", false);
 
         // pub_depth_processed_'s OWN density filter (finishDepthCloud, used
         // for depth_final only), decoupled from voxel_resolution_ above the
@@ -750,6 +753,9 @@ private:
     double lidar_processed_voxel_size_{0.1};
     int lidar_processed_downsample_threshold_{7000};
     bool downsample_leaf_jump_{false};
+    bool preproc_pass_timing_{false};
+    std::vector<std::array<double, 6>> pass_ms_;
+    int pass_scans_{0}, pass_over_budget_{0}, pass_vox_passes_{0}, pass_max_points_{0};
     double depth_processed_voxel_size_{0.1};
     double depth_processed_voxel_size_far_{0.1}, depth_processed_voxel_occupied_thresh_far_{2.0}, depth_processed_split_range_{2.0};
     bool depth_process_on_scan_trigger_{false};
@@ -2406,6 +2412,7 @@ private:
             for (const auto& pt : out.points) local_pts.emplace_back(pt.x, pt.y, pt.z, 1.0);
         }
 
+        const auto tp1 = std::chrono::steady_clock::now();
         // Pass 2: voxel-downsample the RAW scan directly — no crop of any
         // kind, sensor frame — and publish it as-is. This is the ONLY
         // point static_structures_node's own LiDAR subscription reads from
@@ -2474,6 +2481,7 @@ private:
             pub_lidar_voxelized_->publish(voxelized_out);
         }
 
+        const auto tp2 = std::chrono::steady_clock::now();
         // The transform itself is one matrix multiply per point (T_global_base
         // is already in the synced odom message; T_base_lidar_ is cached),
         // not a TF lookup per point or even per callback.
@@ -2514,6 +2522,7 @@ private:
             }
         }
 
+        const auto tp3 = std::chrono::steady_clock::now();
         // Pass 3 (global frame, one combined loop): transform local_pts +
         // slope-aware floor/roof crop together, using heightAboveGround()
         // (bounded to [wall_removal_margin_, ground_roof_offset_]) — the
@@ -2556,6 +2565,9 @@ private:
             while (lidar_leaf_ring_.size() > 5) lidar_leaf_ring_.pop_front();
         }
 
+        const auto tp4 = std::chrono::steady_clock::now();
+        const int pts_before_budget = static_cast<int>(global_cloud.points.size());
+        int n_vox_passes = 0;
         // Pass 4: voxel downsample the general-purpose cloud — adaptive leaf
         // size, matching jo_detector's dynamicDetector::lidarPoseCB/
         // lidarOdomCB (see lidar_processed_voxel_size_'s own declare_parameter
@@ -2589,6 +2601,7 @@ private:
                 // near band alone cannot bring the total under budget (far points are never voxelized): stop
                 if (lidar_processed_voxel_max_range_ > 0.0 && next->size() == downsampled->size()) { downsampled = next; break; }
                 downsampled = next;
+                ++n_vox_passes;
                 if (downsample_leaf_jump_ && static_cast<int>(downsampled->size() + far_pts.size()) > lidar_processed_downsample_threshold_)
                     leaf *= std::max(1.1f, 1.05f * std::sqrt(static_cast<float>(downsampled->size() + far_pts.size()) /
                                                              static_cast<float>(lidar_processed_downsample_threshold_)));
@@ -2607,6 +2620,7 @@ private:
             lidar_processed_downsample_threshold_, downsampled->size(),
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - scan_t0).count());
 
+        const auto tp5 = std::chrono::steady_clock::now();
         // Pass 5: strip points near a wall_planes_global_ entry (also
         // received from static_structures_node), then publish.
         pcl::PointCloud<pcl::PointXYZ> final_cloud;
@@ -2623,6 +2637,31 @@ private:
         out.header.stamp = lidar_msg->header.stamp;
         out.header.frame_id = global_frame_;
         pub_lidar_processed_->publish(out);
+        if (preproc_pass_timing_) {
+            const auto tp6 = std::chrono::steady_clock::now();
+            auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+            pass_ms_.push_back({ms(scan_t0, tp1), ms(tp1, tp2), ms(tp2, tp3), ms(tp3, tp4), ms(tp4, tp5), ms(tp5, tp6)});
+            ++pass_scans_;
+            if (n_vox_passes > 0) ++pass_over_budget_;
+            pass_vox_passes_ += n_vox_passes;
+            pass_max_points_ = std::max(pass_max_points_, pts_before_budget);
+            if (pass_ms_.size() >= 50) {
+                std::array<double, 6> med{};
+                for (size_t k = 0; k < 6; ++k) {
+                    std::vector<double> v;
+                    for (const auto& r : pass_ms_) v.push_back(r[k]);
+                    std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+                    med[k] = v[v.size() / 2];
+                }
+                RCLCPP_INFO(this->get_logger(),
+                    "preproc pass timing (median of %zu): pass1 crop+band voxel %.1f | pass2 raw grid %.1f | odom+ground grid %.1f | "
+                    "pass3 transform+floor/roof crop %.1f | pass4 budget voxel %.1f | pass5 walls+publish %.1f ms || cumulative: "
+                    "%d scans, %d over budget %d (voxel passes %d), max points before budget %d",
+                    pass_ms_.size(), med[0], med[1], med[2], med[3], med[4], med[5], pass_scans_, pass_over_budget_,
+                    lidar_processed_downsample_threshold_, pass_vox_passes_, pass_max_points_);
+                pass_ms_.clear();
+            }
+        }
     }
 };
 
