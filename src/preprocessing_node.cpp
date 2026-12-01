@@ -310,6 +310,10 @@ public:
         lidar_processed_voxel_size_ = this->declare_parameter("lidar_processed_voxel_size", 0.1);
         lidar_processed_voxel_max_range_ = this->declare_parameter("lidar_processed_voxel_max_range", 0.0);
         lidar_processed_downsample_threshold_ = this->declare_parameter("downsample_threshold", 7000);
+        // (1/12/2026, KITTI real-time probe) default false = unchanged (+10% per pass). true: after a pass that is still
+        // over budget, the next leaf is scaled by sqrt(points / budget) (a surface sampled on a grid keeps ~1/leaf^2 points),
+        // at least +10%, so the budget is met in 1-2 passes instead of up to ~7 (each pass re-filters the whole cloud).
+        downsample_leaf_jump_ = this->declare_parameter("downsample_leaf_jump", false);
 
         // pub_depth_processed_'s OWN density filter (finishDepthCloud, used
         // for depth_final only), decoupled from voxel_resolution_ above the
@@ -745,6 +749,7 @@ private:
     double voxel_resolution_{0.15};
     double lidar_processed_voxel_size_{0.1};
     int lidar_processed_downsample_threshold_{7000};
+    bool downsample_leaf_jump_{false};
     double depth_processed_voxel_size_{0.1};
     double depth_processed_voxel_size_far_{0.1}, depth_processed_voxel_occupied_thresh_far_{2.0}, depth_processed_split_range_{2.0};
     bool depth_process_on_scan_trigger_{false};
@@ -2584,7 +2589,11 @@ private:
                 // near band alone cannot bring the total under budget (far points are never voxelized): stop
                 if (lidar_processed_voxel_max_range_ > 0.0 && next->size() == downsampled->size()) { downsampled = next; break; }
                 downsampled = next;
-                leaf *= 1.1f;
+                if (downsample_leaf_jump_ && static_cast<int>(downsampled->size() + far_pts.size()) > lidar_processed_downsample_threshold_)
+                    leaf *= std::max(1.1f, 1.05f * std::sqrt(static_cast<float>(downsampled->size() + far_pts.size()) /
+                                                             static_cast<float>(lidar_processed_downsample_threshold_)));
+                else
+                    leaf *= 1.1f;
             }
         }
         downsampled->points.insert(downsampled->points.end(), far_pts.points.begin(), far_pts.points.end());
