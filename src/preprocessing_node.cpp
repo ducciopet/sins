@@ -496,6 +496,8 @@ public:
             gp.radius = this->declare_parameter("ground_grid_radius", std::max(lidar_range_x_, lidar_range_y_));
             gp.memory_s = this->declare_parameter("ground_grid_memory_s", gp.memory_s);
             gp.robot_radius = this->declare_parameter("ground_grid_robot_radius", gp.robot_radius);
+            gp.flat_cells = this->declare_parameter("ground_grid_flat_cells", false);   // 1/12: same output, faster
+            gp.verify_flat = this->declare_parameter("ground_grid_verify_flat", false); // diagnosis: run both, count diffs
             ground_grid_ = std::make_unique<sins::GroundGrid>(gp);
             pub_ground_grid_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/sins/ground/grid", 1);
             RCLCPP_INFO(this->get_logger(), "ground_model: grid (cell %.2f m, tol %.2f m, max slope %.0f deg, radius %.1f m)",
@@ -755,6 +757,8 @@ private:
     bool downsample_leaf_jump_{false};
     bool preproc_pass_timing_{false};
     std::vector<std::array<double, 6>> pass_ms_;
+    std::vector<std::array<double, 6>> grid_ms_;
+    size_t gpts_n_{0};
     int pass_scans_{0}, pass_over_budget_{0}, pass_vox_passes_{0}, pass_max_points_{0};
     double depth_processed_voxel_size_{0.1};
     double depth_processed_voxel_size_far_{0.1}, depth_processed_voxel_occupied_thresh_far_{2.0}, depth_processed_split_range_{2.0};
@@ -2507,6 +2511,7 @@ private:
             std::vector<Eigen::Vector3d> gpts;
             gpts.reserve(local_pts.size());
             for (const auto& p : local_pts) gpts.emplace_back((T_global_lidar * p).head<3>());
+            gpts_n_ = gpts.size();
             ground_grid_->update(gpts, T_global_base, rclcpp::Time(lidar_msg->header.stamp).seconds());
             if (pub_ground_grid_->get_subscription_count() > 0) {
                 pcl::PointCloud<pcl::PointXYZ> gc;
@@ -2643,6 +2648,8 @@ private:
             pass_ms_.push_back({ms(scan_t0, tp1), ms(tp1, tp2), ms(tp2, tp3), ms(tp3, tp4), ms(tp4, tp5), ms(tp5, tp6)});
             ++pass_scans_;
             if (n_vox_passes > 0) ++pass_over_budget_;
+            if (ground_grid_) { const auto g = ground_grid_->lastMs(); grid_ms_.push_back({g[0], g[1], g[2], static_cast<double>(ground_grid_->lastMem()),
+                                                                                             static_cast<double>(gpts_n_), 0.0}); }
             pass_vox_passes_ += n_vox_passes;
             pass_max_points_ = std::max(pass_max_points_, pts_before_budget);
             if (pass_ms_.size() >= 50) {
@@ -2656,10 +2663,24 @@ private:
                 RCLCPP_INFO(this->get_logger(),
                     "preproc pass timing (median of %zu): pass1 crop+band voxel %.1f | pass2 raw grid %.1f | odom+ground grid %.1f | "
                     "pass3 transform+floor/roof crop %.1f | pass4 budget voxel %.1f | pass5 walls+publish %.1f ms || cumulative: "
-                    "%d scans, %d over budget %d (voxel passes %d), max points before budget %d",
+                    "%d scans, %d over budget %d (voxel passes %d), max points before budget %d | ground grid flat-vs-ref check: %zu scans, %zu differing cells",
                     pass_ms_.size(), med[0], med[1], med[2], med[3], med[4], med[5], pass_scans_, pass_over_budget_,
-                    lidar_processed_downsample_threshold_, pass_vox_passes_, pass_max_points_);
+                    lidar_processed_downsample_threshold_, pass_vox_passes_, pass_max_points_,
+                    ground_grid_ ? ground_grid_->verifyScans() : size_t(0), ground_grid_ ? ground_grid_->verifyDiffCells() : size_t(0));
                 pass_ms_.clear();
+                if (!grid_ms_.empty()) {
+                    std::array<double, 6> gm{};
+                    for (size_t k = 0; k < 5; ++k) {
+                        std::vector<double> v;
+                        for (const auto& r : grid_ms_) v.push_back(r[k]);
+                        std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+                        gm[k] = v[v.size() / 2];
+                    }
+                    RCLCPP_INFO(this->get_logger(), "ground grid timing (median): bucket points %.1f | memory prune %.1f | traversal %.1f ms "
+                                "| memory cells %.0f | input points %.0f | window cells %d", gm[0], gm[1], gm[2], gm[3], gm[4],
+                                ground_grid_->windowCells());
+                    grid_ms_.clear();
+                }
             }
         }
     }

@@ -37,6 +37,8 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <array>
+#include <chrono>
 #include <utility>
 #include <vector>
 
@@ -54,6 +56,11 @@ public:
         double band = 0.10;          // [m] surface = median of the returns within this band above the lowest valid one
         double grad_alpha = 0.5;     // gradient update gain along the growth direction
         double camera_max_age = 0.3; // [s] camera points older than this are not used for a scan
+        // (1/12/2026, KITTI real time) false = unchanged. true: the per-scan points are bucketed into one flat array
+        // (counting sort, stable) instead of one std::vector per window cell; surface() sorts each cell, so the
+        // output is identical by construction. verify_flat: compute both and count differing cells (diagnosis only).
+        bool flat_cells = false;
+        bool verify_flat = false;
     };
 
     explicit GroundGrid(const Params& p) : p_(p) {
@@ -79,23 +86,68 @@ public:
     // One LiDAR scan (global frame) + the robot's pose (global <- base) at its time.
     void update(const std::vector<Eigen::Vector3d>& lidar, const Eigen::Matrix4d& T_global_base, double t) {
         std::lock_guard<std::mutex> lk(m_);
+        if (p_.verify_flat) {
+            const auto mem0 = mem_;
+            updateImpl(lidar, T_global_base, t, false);
+            const auto h_ref = h_;
+            const auto g_ref = g_;
+            const auto mem_ref = mem_;
+            mem_ = mem0;
+            updateImpl(lidar, T_global_base, t, true);
+            size_t diff = 0;
+            for (size_t k = 0; k < h_.size(); ++k) {
+                const bool nb = std::isnan(h_[k]) && std::isnan(h_ref[k]);
+                if (!nb && (h_[k] != h_ref[k] || g_[k] != g_ref[k])) ++diff;
+            }
+            if (mem_ != mem_ref) ++diff;
+            verify_scans_ += 1;
+            verify_diff_cells_ += diff;
+            return;
+        }
+        updateImpl(lidar, T_global_base, t, p_.flat_cells);
+    }
+    size_t verifyScans() const { return verify_scans_; }
+    size_t verifyDiffCells() const { return verify_diff_cells_; }
+
+private:
+    void updateImpl(const std::vector<Eigen::Vector3d>& lidar, const Eigen::Matrix4d& T_global_base, double t, bool flat) {
+        const auto q0 = std::chrono::steady_clock::now();
         const double c = p_.cell;
         const Eigen::Vector3d rp = T_global_base.block<3, 1>(0, 3);
         ci_ = static_cast<int64_t>(std::floor(rp.x() / c));
         cj_ = static_cast<int64_t>(std::floor(rp.y() / c));
         // points per window cell: offset from the cell centre (x, y) and height
-        std::vector<std::vector<Eigen::Vector3d>> cells(static_cast<size_t>(W_) * W_);
+        const size_t ncell = static_cast<size_t>(W_) * W_;
+        std::vector<std::vector<Eigen::Vector3d>> cells(flat ? 0 : ncell);
+        std::vector<size_t> start;                       // flat mode: cell k holds flat_[start[k] .. start[k+1])
+        std::vector<std::pair<size_t, Eigen::Vector3d>> keyed;
         auto add = [&](const Eigen::Vector3d& q) {
             const int64_t i = static_cast<int64_t>(std::floor(q.x() / c)), j = static_cast<int64_t>(std::floor(q.y() / c));
             const int64_t di = i - ci_, dj = j - cj_;
             if (std::abs(di) > R_ || std::abs(dj) > R_) return;
-            cells[idx(static_cast<int>(di), static_cast<int>(dj))].emplace_back(
-                q.x() - (static_cast<double>(i) + 0.5) * c, q.y() - (static_cast<double>(j) + 0.5) * c, q.z());
+            const Eigen::Vector3d v(q.x() - (static_cast<double>(i) + 0.5) * c, q.y() - (static_cast<double>(j) + 0.5) * c, q.z());
+            const size_t k = idx(static_cast<int>(di), static_cast<int>(dj));
+            if (flat) keyed.emplace_back(k, v);
+            else cells[k].push_back(v);
         };
+        if (flat) keyed.reserve(lidar.size());
         for (const auto& q : lidar) add(q);
         for (const auto& kv : cams_)
             if (t - kv.second.first <= p_.camera_max_age && kv.second.first - t <= p_.camera_max_age)
                 for (const auto& q : kv.second.second) add(q);
+        if (flat) {                                      // stable counting sort by cell
+            start.assign(ncell + 1, 0);
+            for (const auto& e : keyed) ++start[e.first + 1];
+            for (size_t k = 0; k < ncell; ++k) start[k + 1] += start[k];
+            flat_.resize(keyed.size());
+            std::vector<size_t> pos(start.begin(), start.end() - 1);
+            for (const auto& e : keyed) flat_[pos[e.first]++] = e.second;
+        }
+        auto cellPts = [&](size_t k) -> std::pair<const Eigen::Vector3d*, size_t> {
+            if (flat) return {flat_.data() + start[k], start[k + 1] - start[k]};
+            return {cells[k].data(), cells[k].size()};
+        };
+        const auto q1 = std::chrono::steady_clock::now();
         // memory: drop the old and the far
         for (auto it = mem_.begin(); it != mem_.end();) {
             const int64_t i = it->first.first, j = it->first.second;
@@ -104,6 +156,7 @@ public:
             else
                 ++it;
         }
+        const auto q2 = std::chrono::steady_clock::now();
         std::fill(h_.begin(), h_.end(), std::numeric_limits<double>::quiet_NaN());
         std::fill(g_.begin(), g_.end(), Eigen::Vector2d::Zero());
         // robot base plane: z = rp.z + g0 . (xy - rp.xy), g0 from the base_link z axis
@@ -118,7 +171,8 @@ public:
             if (std::abs(di) <= nr && std::abs(dj) <= nr) {
                 const double zb = rp.z() + g0.dot(centre - rp.head<2>());
                 double z;
-                const bool ok = surface(cells[k], zb - 0.3, g0, z) && z <= zb + 0.3;
+                const auto cp = cellPts(k);
+                const bool ok = surface(cp.first, cp.second, zb - 0.3, g0, z) && z <= zb + 0.3;
                 h_[k] = ok ? z : zb;
                 g_[k] = g0;
                 continue;
@@ -141,7 +195,8 @@ public:
             const double pred = h_[kp] + g_[kp].dot(step);
             const double lo = pred - p_.tol, hi = pred + p_.tol;
             double z;
-            bool ok = surface(cells[k], lo, g_[kp], z) && z <= hi;
+            const auto cp = cellPts(k);
+            bool ok = surface(cp.first, cp.second, lo, g_[kp], z) && z <= hi;
             if (!ok) {
                 const auto m = mem_.find({ci_ + di, cj_ + dj});
                 if (m != mem_.end() && m->second.first >= lo && m->second.first <= hi) {
@@ -157,14 +212,22 @@ public:
                 const double nrm = gn.norm();
                 if (nrm > gmax_) gn *= gmax_ / nrm;
                 g_[k] = gn;
-                if (!cells[k].empty()) mem_[{ci_ + di, cj_ + dj}] = std::make_pair(z, t);
+                if (cp.second > 0) mem_[{ci_ + di, cj_ + dj}] = std::make_pair(z, t);
             } else {
                 h_[k] = pred;                  // under an object: keep the trend, let it fade
                 g_[k] = 0.5 * g_[kp];
             }
         }
         valid_ = true;
+        const auto q3 = std::chrono::steady_clock::now();
+        auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        last_ms_ = {ms(q0, q1), ms(q1, q2), ms(q2, q3)};
+        last_mem_ = mem_.size();
     }
+public:
+    std::array<double, 3> lastMs() const { return last_ms_; }   // bucket points, memory prune, traversal [ms]
+    size_t lastMem() const { return last_mem_; }
+    int windowCells() const { return W_ * W_; }
 
     // Height of p above the ground model; NaN outside the grid or before the first update.
     double heightAbove(const Eigen::Vector3d& p) const {
@@ -203,11 +266,12 @@ private:
 
     // A cell's surface along gradient g: heights referred to the centre (z - g . offset), the lowest one >= lo, then
     // the median of those within band above it.
-    bool surface(const std::vector<Eigen::Vector3d>& pts, double lo, const Eigen::Vector2d& g, double& z) const {
-        if (pts.empty()) return false;
+    bool surface(const Eigen::Vector3d* pts, size_t npts, double lo, const Eigen::Vector2d& g, double& z) const {
+        if (npts == 0) return false;
         std::vector<double> v;
-        v.reserve(pts.size());
-        for (const auto& q : pts) {
+        v.reserve(npts);
+        for (size_t u = 0; u < npts; ++u) {
+            const Eigen::Vector3d& q = pts[u];
             const double zc = q.z() - g.x() * q.x() - g.y() * q.y();
             if (zc >= lo) v.push_back(zc);
         }
@@ -230,6 +294,10 @@ private:
     std::map<std::pair<int64_t, int64_t>, std::pair<double, double>> mem_;
     std::unordered_map<std::string, std::pair<double, std::vector<Eigen::Vector3d>>> cams_;
     mutable std::mutex m_;
+    std::vector<Eigen::Vector3d> flat_;
+    size_t verify_scans_{0}, verify_diff_cells_{0};
+    std::array<double, 3> last_ms_{0, 0, 0};
+    size_t last_mem_{0};
 };
 
 }  // namespace sins
