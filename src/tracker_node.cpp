@@ -510,6 +510,15 @@ struct Track {
     std::deque<std::array<double, 3>> cons_hist;   // (stamp, x, y) of the observed centre, track_motion_consistency_window
     int unmatched_streak = 0;
     bool pub_dynamic = false;
+    // track_edge_motion: observed box centre minus the motion anchor the KF follows, and the last matched box's
+    // axis-aligned footprint (min x, max x, min y, max y)
+    Eigen::Vector2d vis_offset = Eigen::Vector2d::Zero();
+    std::array<double, 4> last_aabb{{0.0, 0.0, 0.0, 0.0}};
+    bool has_aabb = false;
+    // track_footprint_assoc_margin: the last full footprint (largest recent box) and the KF anchor when it was seen
+    bool full_valid = false;
+    vision_msgs::msg::BoundingBox3D full_box;
+    Eigen::Vector3d full_kf = Eigen::Vector3d::Zero();
     std::vector<Eigen::Vector2d> shape_hull;   // track_shape_assoc: ground occupied while still (convex hull of footprints)
     std::deque<std::pair<double, double>> shape_diam_hist;   // (stamp, hull diameter): the shape is settled once it stops growing
     bool retired = false;
@@ -1135,6 +1144,22 @@ public:
         // (2) if unmatched it spawns no new track. CODa seq 10 (24/11): a missed vehicle holds ~6 debug tracks of pieces
         // (1.6 x 0.3 m, static or re-born every scan) while the whole-vehicle track coasts unmatched 27% of the time.
         extent_assoc_margin_ = declare_parameter<double>("track_extent_assoc_margin", -1.0);
+        // track_edge_motion (default false, 2/12): motion of a partly seen object from its STABLE edges. Passing a
+        // still object, the robot sees a different part of it each scan, so the centre of its box slides along the
+        // object (KITTI parked cars: 1-3 m) and the KF reads the slide as velocity (median 0.57 m/s); the drifting
+        // prediction then fails the speed/dist/direction gates and the object is re-born as a new track (80% of the
+        // parked-car tracks lost within ~2 s of leaving the camera FOV). A rigid translation moves both edges of the
+        // footprint by the same amount; a change of the visible part moves one edge and leaves the other. Per axis
+        // the displacement is therefore the minmod of the two edge displacements (0 if they disagree in sign, else
+        // the smaller): the KF follows that anchor, and the observed-minus-anchor offset (at most half the object's
+        // extent) is added back to the published box. Any class: a walking person moves both edges.
+        edge_motion_ = declare_parameter<bool>("track_edge_motion", false);
+        // >= 0 (default -1 = off, 2/12): outside every camera FOV, a detection whose centre lies inside the track's last
+        // full footprint (+ this margin [m]) - placed where it was seen, or moved by the KF since - and that is no
+        // larger than it, is a piece of that object: the centre-based hard gates (not the top height) are waived, and
+        // if unmatched it spawns no new track. Two solid objects cannot share ground, so any confirmed track, any class.
+        footprint_assoc_margin_ = declare_parameter<double>("track_footprint_assoc_margin", -1.0);
+        footprint_full_ratio_ = declare_parameter<double>("track_footprint_full_ratio", 0.9);
         // ...and the reject applies only when the candidate lies within this radius [m] of a moving confirmed track's
         // prediction (published dynamic or of a dynamic class): it blocks the takeover, not a still object's own sliding
         // centroid (first version without it, chain E 0_w1: -9 MOTA, static tracks re-born on every partial view).
@@ -1569,9 +1594,13 @@ private:
     bool isDuplicateOfExistingTrack(const vision_msgs::msg::Detection3D& d, const std::vector<int>& track_ids,
                                     const std::vector<Eigen::Vector3d>& predicted_pos) const {
         const auto& c = d.bbox.center.position;
+        const bool det_outside = footprint_assoc_margin_ >= 0.0 && !insideAnyCameraFov(Eigen::Vector3d(c.x, c.y, c.z));
         for (size_t ti = 0; ti < track_ids.size(); ++ti) {
             const Track& tr = tracks_.at(track_ids[ti]);
             if (inTrackExtent(tr, predicted_pos[ti], d)) return true;   // a piece of a moving object: no new track
+            if (det_outside && !insideAnyCameraFov(predicted_pos[ti]) && inFootprint(tr, d)) {   // track_footprint_assoc_margin
+                ++footprint_spawn_blocks_; return true;
+            }
             const double centerDist = std::hypot(predicted_pos[ti].x() - c.x, predicted_pos[ti].y() - c.y);
             if (centerDist >= duplicate_track_dist_thresh_) continue;
             const Footprint predFp{predicted_pos[ti].x() - tr.size.x * 0.5, predicted_pos[ti].x() + tr.size.x * 0.5,
@@ -2338,6 +2367,9 @@ private:
         if (shape_assoc_ || publish_coasting_pd_ticks_ > 0)
             RCLCPP_INFO(get_logger(), "shape assoc: %zu in-shape candidates, %zu hull resets; PD coasting publications %zu (total)",
                         shape_in_matches_, shape_hull_resets_, pd_coast_pubs_);
+        if (edge_motion_ || footprint_assoc_margin_ >= 0.0)
+            RCLCPP_INFO(get_logger(), "fov-exit fix: %zu footprint candidates, %zu footprint spawn blocks, %zu edge-offset clamps (total)",
+                        footprint_matches_, footprint_spawn_blocks_, edge_offset_clamps_);
         if (travel_proof_inherit_min_dist_ > 0.0)
         {
             RCLCPP_INFO(get_logger(), "path history inherited by %d new tracks in the last 50 ticks", proof_inherits_);
@@ -2384,7 +2416,7 @@ private:
         for (auto& [id, tr] : tracks_) {
             tr.kf.predict(dt, q_pos_, q_vel_, q_acc_);
             track_ids.push_back(id);
-            predicted_pos.push_back(tr.kf.pos());
+            predicted_pos.push_back(tr.kf.pos() + Eigen::Vector3d(tr.vis_offset.x(), tr.vis_offset.y(), 0.0));   // observed-centre prediction
         }
         if (fragment_merge_margin_ >= 0.0) mergeFragments(msg, points_by_det, track_ids, predicted_pos);
 
@@ -2438,7 +2470,9 @@ private:
                 const double predDist = std::hypot(c.x - predicted_pos[ti].x(), c.y - predicted_pos[ti].y());
                 const bool in_extent = inTrackExtent(tr, predicted_pos[ti], d);   // track_extent_assoc_margin
                 if (in_extent) ++extent_matches_;
-                const bool in_shape = inShape(tr, d.bbox) || in_extent;   // track_shape_assoc: centre-based hard gates do not apply
+                const bool in_fp = footprint_assoc_margin_ >= 0.0 && !inside_fov_pred && !inside_fov_curr && inFootprint(tr, d);
+                if (in_fp) ++footprint_matches_;
+                const bool in_shape = inShape(tr, d.bbox) || in_extent || in_fp;   // track_shape_assoc: centre-based hard gates do not apply
                 if (in_shape) ++shape_in_matches_;
                 // partial-view jitter allowance (track_jitter_footprint_scale): see the parameter's own comment
                 const double jitter = jitter_fp_scale_ > 0.0
@@ -2487,7 +2521,7 @@ private:
                                      std::hypot(c.x - tr.last_obs.x, c.y - tr.last_obs.y) <= height_same_place_r_;
                 if (posture && height_known && std::abs(det_top - tr.top_z) > max_top_diff_) ++posture_waived_;
                 const double topDiff = (height_known && !posture) ? std::abs(det_top - tr.top_z) : 0.0;
-                if (!in_shape && topDiff > max_top_diff_) { noteReject(ti, di, "height"); continue; }
+                if ((!in_shape || in_fp) && topDiff > max_top_diff_) { noteReject(ti, di, "height"); continue; }
                 // Classified-track baseline size gate (no v1 equivalent): the check above compares the
                 // candidate against tr.size, the LATEST matched size — which can drift gradually tick-by-tick,
                 // never individually exceeding gate_size, while compounding into a large cumulative change.
@@ -2942,13 +2976,33 @@ private:
                     if (track_publish_stationary_ || obsSpeed >= minSpeed) tr.confirmed = true;
                 }
             }
+            Eigen::Vector3d z_obs(d.bbox.center.position.x, d.bbox.center.position.y, d.bbox.center.position.z);
+            Eigen::Vector2d shift(z_obs.x() - tr.last_obs.x, z_obs.y() - tr.last_obs.y);   // raw centre displacement
+            if (edge_motion_) {   // track_edge_motion: the KF follows the stable-edge anchor, see the parameter
+                const auto bb = aabbOf(d.bbox);
+                if (tr.has_aabb) {
+                    const Eigen::Vector2d stable(minmod(bb[0] - tr.last_aabb[0], bb[1] - tr.last_aabb[1]),
+                                                 minmod(bb[2] - tr.last_aabb[2], bb[3] - tr.last_aabb[3]));
+                    tr.vis_offset += shift - stable;
+                    shift = stable;
+                    const double lim = 0.5 * std::max(trackExtent(tr), std::max(d.bbox.size.x, d.bbox.size.y));
+                    if (tr.vis_offset.norm() > lim) { tr.vis_offset *= lim / tr.vis_offset.norm(); ++edge_offset_clamps_; }
+                }
+                tr.last_aabb = bb; tr.has_aabb = true;
+                z_obs.x() -= tr.vis_offset.x(); z_obs.y() -= tr.vis_offset.y();
+            }
             if (two_point_init_ && tr.hits == 2) {   // second observation: velocity from the two points (track_two_point_init)
                 const double elapsed = std::max(tr.last_obs_stamp > 0.0 ? stamp - tr.last_obs_stamp : dt, 1e-3);
-                const Eigen::Vector3d z(d.bbox.center.position.x, d.bbox.center.position.y, d.bbox.center.position.z);
-                const Eigen::Vector3d v((z.x() - tr.last_obs.x) / elapsed, (z.y() - tr.last_obs.y) / elapsed, 0.0);
-                tr.kf.initWithVelocity(z, v, r_pos_, 2.0 * r_pos_ / (elapsed * elapsed), p_init_);
+                const Eigen::Vector3d v(shift.x() / elapsed, shift.y() / elapsed, 0.0);
+                tr.kf.initWithVelocity(z_obs, v, r_pos_, 2.0 * r_pos_ / (elapsed * elapsed), p_init_);
             } else {
-                tr.kf.update(Eigen::Vector3d(d.bbox.center.position.x, d.bbox.center.position.y, d.bbox.center.position.z), r_pos_);
+                tr.kf.update(z_obs, r_pos_);
+            }
+            if (footprint_assoc_margin_ >= 0.0) {   // track_footprint_assoc_margin: remember the last full footprint
+                const double e = std::max(d.bbox.size.x, d.bbox.size.y);
+                if (!tr.full_valid || e >= footprint_full_ratio_ * std::max(tr.full_box.size.x, tr.full_box.size.y)) {
+                    tr.full_box = d.bbox; tr.full_kf = tr.kf.pos(); tr.full_valid = true;
+                }
             }
             tr.size = d.bbox.size;
             noteExtent(tr, stamp);
@@ -3304,6 +3358,7 @@ private:
             Track tr;
             tr.id = next_id_++;
             tr.birth_x = d.bbox.center.position.x; tr.birth_y = d.bbox.center.position.y;
+            if (edge_motion_) { tr.last_aabb = aabbOf(d.bbox); tr.has_aabb = true; }
             {   // potential heir of a nearby classified track that passed this detection over (see handOverClass())
                 const auto& c = d.bbox.center.position;
                 double best = class_handover_dist_;
@@ -3707,7 +3762,7 @@ private:
             vision_msgs::msg::Detection3D d;
             d.header = arr.header;
             d.id = "track_" + std::to_string(id);
-            Eigen::Vector3d box_center = tr.kf.pos();
+            Eigen::Vector3d box_center = tr.kf.pos() + Eigen::Vector3d(tr.vis_offset.x(), tr.vis_offset.y(), 0.0);
             if (coast_pd && !dynamic)   // a still object missed this tick stays where it was last seen (its KF velocity is noise)
                 box_center = Eigen::Vector3d(tr.last_obs.x, tr.last_obs.y, tr.last_obs.z);
             auto box_size = tr.size;
@@ -3946,6 +4001,33 @@ private:
     bool shape_assoc_{false};
     double shape_assoc_margin_{0.3}, shape_assoc_max_length_{12.0}, shape_settle_window_{1.0}, shape_settle_growth_{0.3};
     size_t shape_in_matches_ = 0, shape_hull_resets_ = 0, pd_coast_pubs_ = 0;
+    bool edge_motion_{false};
+    double footprint_assoc_margin_{-1.0}, footprint_full_ratio_{0.9};
+    size_t footprint_matches_ = 0, edge_offset_clamps_ = 0;
+    mutable size_t footprint_spawn_blocks_ = 0;
+    static std::array<double, 4> aabbOf(const vision_msgs::msg::BoundingBox3D& b) {
+        std::array<double, 4> a{{1e18, -1e18, 1e18, -1e18}};
+        for (const auto& c : footprintCorners(b)) {
+            a[0] = std::min(a[0], c.x()); a[1] = std::max(a[1], c.x()); a[2] = std::min(a[2], c.y()); a[3] = std::max(a[3], c.y());
+        }
+        return a;
+    }
+    static double minmod(double a, double b) { return a * b <= 0.0 ? 0.0 : (a > 0.0 ? std::min(a, b) : std::max(a, b)); }
+    // track_footprint_assoc_margin: is d a piece of tr's object, by its last full footprint (see the parameter)?
+    bool inFootprint(const Track& tr, const vision_msgs::msg::Detection3D& d) const {
+        if (footprint_assoc_margin_ < 0.0 || !tr.confirmed || !tr.full_valid) return false;
+        const auto& f = tr.full_box;
+        if (std::max(d.bbox.size.x, d.bbox.size.y) > std::max(f.size.x, f.size.y) + footprint_assoc_margin_) return false;
+        const double yaw = yawOf(f.center.orientation), cs = std::cos(yaw), sn = std::sin(yaw);
+        const Eigen::Vector3d mv = tr.kf.pos() - tr.full_kf;
+        for (int k = 0; k < 2; ++k) {
+            const double dx = d.bbox.center.position.x - f.center.position.x - (k ? mv.x() : 0.0);
+            const double dy = d.bbox.center.position.y - f.center.position.y - (k ? mv.y() : 0.0);
+            if (std::abs(dx * cs + dy * sn) <= 0.5 * f.size.x + footprint_assoc_margin_ &&
+                std::abs(-dx * sn + dy * cs) <= 0.5 * f.size.y + footprint_assoc_margin_) return true;
+        }
+        return false;
+    }
 
     // footprint corners (x, y) of a detection box, yaw from its orientation
     static std::array<Eigen::Vector2d, 4> footprintCorners(const vision_msgs::msg::BoundingBox3D& b) {
