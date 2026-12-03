@@ -229,6 +229,9 @@ public:
         if (yolo_leaf_fallback_connected_)
             std::fprintf(stderr, "[preprocessing_node] yolo_leaf_fallback_connected final: %zu box fallbacks, %zu with a leaf, %.3f ms per fallback\n",
                          leaf_fb_n_, leaf_fb_found_, leaf_fb_n_ ? leaf_fb_ms_ / static_cast<double>(leaf_fb_n_) : 0.0);
+        if (yolo_leaf_mask_merge_)
+            std::fprintf(stderr, "[preprocessing_node] yolo_leaf_mask_merge final: %zu leaves extended, %zu groups added, %zu points added\n",
+                         mask_merge_leaves_, mask_merge_groups_, mask_merge_pts_);
         if (yolo_leaf_connected_)
             std::fprintf(stderr, "[preprocessing_node] yolo_leaf_connected final: %zu leaves, points kept %.1f%%, %.3f ms per leaf\n",
                          leaf_conn_n_, 100.0 * static_cast<double>(leaf_conn_pts_kept_) / static_cast<double>(std::max<size_t>(1, leaf_conn_pts_in_)),
@@ -413,6 +416,19 @@ public:
         // >= yolo_leaf_min_box_coverage of the box width (an occluder in front, a bollard, covers a sliver of it; the
         // wall behind is farther). No distance window anywhere on the points of a YOLO detection.
         yolo_leaf_fallback_connected_ = this->declare_parameter("yolo_leaf_fallback_connected", false);
+        // yolo_leaf_mask_merge (default off; detection-first plan, user 2/12): with yolo_leaf_connected, the leaf keeps every
+        // 3D group of the instance mask that lies at the depth of the main (largest) group, not only the main group.
+        // A car split by glass or dark paint (no returns) gives pieces > the connect radius apart that are still inside
+        // ONE YOLO instance: the mask is the evidence that they are one object. A group joins only if
+        //  - its median camera depth is within [min, max] camera depth of the main group +- yolo_leaf_mask_merge_depth_margin
+        //    (background seen through windows or past the silhouette lies farther; an occluder lies nearer),
+        //  - its height range overlaps the main group's by >= yolo_leaf_mask_merge_min_z_overlap of the shorter one,
+        //  - it has >= yolo_leaf_mask_merge_min_points points.
+        // The fusion then cuts the agent to the whole object instead of its largest piece (refinement keeps one box).
+        yolo_leaf_mask_merge_ = this->declare_parameter("yolo_leaf_mask_merge", false);
+        yolo_leaf_mask_merge_depth_margin_ = this->declare_parameter("yolo_leaf_mask_merge_depth_margin", 1.0);
+        yolo_leaf_mask_merge_min_z_overlap_ = this->declare_parameter("yolo_leaf_mask_merge_min_z_overlap", 0.5);
+        yolo_leaf_mask_merge_min_points_ = static_cast<int>(this->declare_parameter("yolo_leaf_mask_merge_min_points", 3));
         // Same class list the YOLO detection nodes use (cfg/coco.names by default) — loaded here only to turn a
         // detection's class STRING into a small numeric index for the semantic-leaves cloud (see
         // publishSemanticLeaves's own comment on why a number, not the string, travels on the wire).
@@ -778,6 +794,10 @@ private:
     bool yolo_leaf_fallback_connected_ = false;
     double yolo_leaf_connect_radius_ = 0.5, yolo_leaf_connect_radius_per_m_ = 0.0;
     size_t leaf_conn_n_ = 0, leaf_conn_pts_in_ = 0, leaf_conn_pts_kept_ = 0;
+    bool yolo_leaf_mask_merge_ = false;
+    double yolo_leaf_mask_merge_depth_margin_ = 1.0, yolo_leaf_mask_merge_min_z_overlap_ = 0.5;
+    int yolo_leaf_mask_merge_min_points_ = 3;
+    size_t mask_merge_leaves_ = 0, mask_merge_groups_ = 0, mask_merge_pts_ = 0;
     double leaf_conn_ms_ = 0.0;
     size_t leaf_fb_n_ = 0, leaf_fb_found_ = 0;
     double leaf_fb_ms_ = 0.0;
@@ -1831,7 +1851,35 @@ private:
                         std::vector<float> ds = depths;
                         std::nth_element(ds.begin(), ds.begin() + static_cast<long>(ds.size() / 2), ds.end());
                         const double r = std::max(yolo_leaf_connect_radius_, yolo_leaf_connect_radius_per_m_ * ds[ds.size() / 2]);
-                        const auto keep = largestConnected(q, r);
+                        auto keep = largestConnected(q, r);
+                        if (yolo_leaf_mask_merge_) {  // see yolo_leaf_mask_merge's own comment
+                            const auto group = connectedGroups(q, r);
+                            const Eigen::RowVector4d zrow = T_global_depth.row(2);  // height = global z (a depth camera's own z is its optical axis)
+                            const auto zg = [&](size_t i) { return static_cast<float>(zrow.dot(Eigen::Vector4d(q[i].x(), q[i].y(), q[i].z(), 1.0))); };
+                            int mainG = -1;
+                            float dLo = std::numeric_limits<float>::max(), dHi = -dLo, zLo = dLo, zHi = -dLo;
+                            for (size_t i = 0; i < pv.size(); ++i)
+                                if (keep[i]) { mainG = group[i]; dLo = std::min(dLo, pv[i].first); dHi = std::max(dHi, pv[i].first);
+                                               zLo = std::min(zLo, zg(i)); zHi = std::max(zHi, zg(i)); }
+                            std::unordered_map<int, std::vector<size_t>> members;
+                            for (size_t i = 0; i < group.size(); ++i) if (group[i] != mainG) members[group[i]].push_back(i);
+                            const float m = static_cast<float>(yolo_leaf_mask_merge_depth_margin_);
+                            size_t added = 0;
+                            for (auto& [g, idx] : members) {
+                                if (static_cast<int>(idx.size()) < yolo_leaf_mask_merge_min_points_) continue;
+                                std::vector<float> gd; gd.reserve(idx.size());
+                                float gzLo = std::numeric_limits<float>::max(), gzHi = -gzLo;
+                                for (const size_t i : idx) { gd.push_back(pv[i].first); gzLo = std::min(gzLo, zg(i)); gzHi = std::max(gzHi, zg(i)); }
+                                std::nth_element(gd.begin(), gd.begin() + static_cast<long>(gd.size() / 2), gd.end());
+                                const float md = gd[gd.size() / 2];
+                                if (md < dLo - m || md > dHi + m) continue;
+                                const float ov = std::min(zHi, gzHi) - std::max(zLo, gzLo), shorter = std::max(0.05f, std::min(zHi - zLo, gzHi - gzLo));
+                                if (ov < static_cast<float>(yolo_leaf_mask_merge_min_z_overlap_) * shorter) continue;
+                                for (const size_t i : idx) keep[i] = 1;
+                                ++mask_merge_groups_; added += idx.size();
+                            }
+                            if (added) { ++mask_merge_leaves_; mask_merge_pts_ += added; }
+                        }
                         for (size_t i = 0; i < pv.size(); ++i)
                             if (keep[i]) {
                                 const auto& pd = pv[i].second;
