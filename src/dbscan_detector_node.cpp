@@ -276,6 +276,13 @@ public:
         // and the mask never joined the LiDAR pieces of one vehicle.
         fusion_late_leaves_static_check_ = declare_parameter<bool>("fusion_late_leaves_static_check", false);
         fusion_late_leaves_static_frac_ = declare_parameter<double>("fusion_late_leaves_static_frac", 0.7);
+        // fusion_late_leaves_no_cut (default off; detection-first step 1c, 3/12): a late leaf that passed the static check
+        // ABSORBS the fragments inside its box (yolo_refine_merge_fragments' rule) and labels the object, but does NOT cut it
+        // to the leaf's points: the object keeps all its points plus the fragments and its box is refit on that union.
+        // Why: step 1b (cut + absorb) halved in-FOV vehicle fragmentation but split slow walkers in 4 times more cases
+        // (person in-FOV fragmented 5% -> 23%): a person moving 14 cm in 100 ms passes the static test, and the cut with the
+        // OLD leaf box left the part that moved as a separate re-clustered piece. Absorbing never splits; only on-time leaves cut.
+        fusion_late_leaves_no_cut_ = declare_parameter<bool>("fusion_late_leaves_no_cut", false);
         fusion_late_leaves_track_radius_ = declare_parameter<double>("fusion_late_leaves_track_radius", 1.5);
         tracks_topic_ = declare_parameter<std::string>("tracks_topic", "/sins/tracker/tracks");
         // true: a refining leaf (iou association) also absorbs the OTHER unclaimed fused objects that lie inside it
@@ -821,6 +828,8 @@ private:
     bool fusion_late_leaves_motion_comp_{false};
     bool fusion_late_leaves_static_check_{false};
     double fusion_late_leaves_static_frac_{0.7};
+    bool fusion_late_leaves_no_cut_{false};
+    size_t late_absorb_only_ = 0;   // late static leaves that absorbed fragments without a cut (step 1c diagnostic)
     size_t late_static_ = 0, late_static_tested_ = 0;
     double fusion_late_leaves_track_radius_{1.5};
     std::string tracks_topic_;
@@ -1191,8 +1200,8 @@ private:
         if (late_leaf_age_ms_.size() >= 100) {
             std::sort(late_leaf_age_ms_.begin(), late_leaf_age_ms_.end());
             RCLCPP_INFO(get_logger(), "fused leaves: scan - leaf stamp median %.1f ms, p90 %.1f ms (100 leaf sets); late leaves class-only so far: %zu, "
-                        "motion-compensated: %zu; static-checked %zu of %zu tested; fragments merged into a leaf: %zu",
-                        late_leaf_age_ms_[50], late_leaf_age_ms_[90], late_class_only_, late_compensated_, late_static_, late_static_tested_, fragments_merged_);
+                        "motion-compensated: %zu; static-checked %zu of %zu tested; absorb-only (no cut) %zu; fragments merged into a leaf: %zu",
+                        late_leaf_age_ms_[50], late_leaf_age_ms_[90], late_class_only_, late_compensated_, late_static_, late_static_tested_, late_absorb_only_, fragments_merged_);
             late_leaf_age_ms_.clear();
         }
         if (split_masked_ && pending_.lidar) undoMaskedSplits();
@@ -1465,7 +1474,7 @@ private:
                             }
                             hit += found;
                         }
-                        if (static_cast<double>(hit) >= fusion_late_leaves_static_frac_ * static_cast<double>(bp.size())) { ok[li] = 1; ++late_static_; }
+                        if (static_cast<double>(hit) >= fusion_late_leaves_static_frac_ * static_cast<double>(bp.size())) { ok[li] = 2; ++late_static_; }   // 2 = late but static (1 = on time)
                     }
                 }
                 if (!late || !fusion_late_leaves_motion_comp_ || tracks_.empty()) continue;
@@ -1687,6 +1696,36 @@ private:
                         if (!absorb.empty()) {
                             merged_pts = o.pts;
                             for (size_t fj : absorb) merged_pts.insert(merged_pts.end(), fused[fj].pts.begin(), fused[fj].pts.end());
+                        }
+                    }
+                    if (fusion_late_leaves_no_cut_ && !by_points) {
+                        const auto& gok = leaf_geom_ok[camera_names_[k] + "_yolo"];
+                        if (li < gok.size() && gok[li] == 2) {   // late static leaf: absorb + label, never cut (step 1c)
+                            if (!absorb.empty()) {
+                                std::vector<int> uidx(merged_pts.size());
+                                std::iota(uidx.begin(), uidx.end(), 0);
+                                Eigen::Vector3d uc = Eigen::Vector3d::Zero();
+                                for (const auto& q : merged_pts) uc += q.cast<double>();
+                                uc /= static_cast<double>(merged_pts.size());
+                                Obb ubox = obf::computeObb(merged_pts, uidx, yaw_only_, yaw_only_ ? localUp(floor_planes_, uc) : Eigen::Vector3d::UnitZ());
+                                if (boxOk(ubox, merged_pts)) {
+                                    for (size_t fj : absorb) {
+                                        o.mask |= fused[fj].mask;
+                                        fused[fj].absorbed = true;
+                                        fused[fj].yolo_refined = true;
+                                        fused[fj].pts.clear();
+                                        ++fragments_merged_;
+                                    }
+                                    o.box = ubox;
+                                    o.pts = std::move(merged_pts);
+                                    ++late_absorb_only_;
+                                }
+                            }
+                            o.yolo_refined = true;
+                            o.yolo_class = leaves.box_class[li];
+                            o.yolo_track_id = leaves.box_track_id[li];
+                            ++refined;
+                            continue;
                         }
                     }
                     const std::vector<Eigen::Vector3f>& opts = absorb.empty() ? o.pts : merged_pts;
