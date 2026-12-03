@@ -268,6 +268,14 @@ public:
         // object's motion separates them. A leaf with no track nearby keeps the class-only rule. With a camera that is
         // on time the leaf is never late and nothing changes.
         fusion_late_leaves_motion_comp_ = declare_parameter<bool>("fusion_late_leaves_motion_comp", false);
+        // fusion_late_leaves_static_check (default off; detection-first step 1, 3/12): a LATE leaf (see fusion_late_leaves_max_age)
+        // keeps its geometry - cut AND yolo_refine_merge_fragments - when its object did not move between the image and this
+        // scan: >= fusion_late_leaves_static_frac of the leaf's points have a point of THIS LiDAR scan within the LiDAR
+        // spacing at that range (lidar_eps). A parked car passes; a moving object fails and stays class-only, as now.
+        // Measured 3/12 on CODa: leaves lag the scan by ~100 ms with fusion_timeout_sec 0, so most leaves were class-only
+        // and the mask never joined the LiDAR pieces of one vehicle.
+        fusion_late_leaves_static_check_ = declare_parameter<bool>("fusion_late_leaves_static_check", false);
+        fusion_late_leaves_static_frac_ = declare_parameter<double>("fusion_late_leaves_static_frac", 0.7);
         fusion_late_leaves_track_radius_ = declare_parameter<double>("fusion_late_leaves_track_radius", 1.5);
         tracks_topic_ = declare_parameter<std::string>("tracks_topic", "/sins/tracker/tracks");
         // true: a refining leaf (iou association) also absorbs the OTHER unclaimed fused objects that lie inside it
@@ -811,6 +819,9 @@ private:
     std::vector<double> late_leaf_age_ms_;
     size_t late_class_only_ = 0;   // late leaves that gave their class without a geometric cut (diagnostic)
     bool fusion_late_leaves_motion_comp_{false};
+    bool fusion_late_leaves_static_check_{false};
+    double fusion_late_leaves_static_frac_{0.7};
+    size_t late_static_ = 0, late_static_tested_ = 0;
     double fusion_late_leaves_track_radius_{1.5};
     std::string tracks_topic_;
     bool yolo_refine_merge_fragments_{false};
@@ -828,6 +839,12 @@ private:
     double occ_ms_ = 0.0;
     double scale_merge_ms_ = 0.0;
     size_t late_compensated_ = 0, fragments_merged_ = 0;   // diagnostics
+    std::unordered_map<long long, std::vector<Eigen::Vector3f>> scan_hash_;
+    double scan_hash_stamp_ = -1.0, scan_cell_ = 0.5;
+    static long long packKey(long x, long y, long z) { return ((x & 0x1FFFFF) << 42) | ((y & 0x1FFFFF) << 21) | (z & 0x1FFFFF); }
+    long long cellKey(const Eigen::Vector3f& q) const {
+        return packKey(static_cast<long>(std::floor(q.x() / scan_cell_)), static_cast<long>(std::floor(q.y() / scan_cell_)), static_cast<long>(std::floor(q.z() / scan_cell_)));
+    }
     struct TrackState { Eigen::Vector3d pos, vel; };
     std::vector<TrackState> tracks_;
     double tracks_stamp_ = 0.0;
@@ -1174,8 +1191,8 @@ private:
         if (late_leaf_age_ms_.size() >= 100) {
             std::sort(late_leaf_age_ms_.begin(), late_leaf_age_ms_.end());
             RCLCPP_INFO(get_logger(), "fused leaves: scan - leaf stamp median %.1f ms, p90 %.1f ms (100 leaf sets); late leaves class-only so far: %zu, "
-                        "motion-compensated: %zu; fragments merged into a leaf: %zu",
-                        late_leaf_age_ms_[50], late_leaf_age_ms_[90], late_class_only_, late_compensated_, fragments_merged_);
+                        "motion-compensated: %zu; static-checked %zu of %zu tested; fragments merged into a leaf: %zu",
+                        late_leaf_age_ms_[50], late_leaf_age_ms_[90], late_class_only_, late_compensated_, late_static_, late_static_tested_, fragments_merged_);
             late_leaf_age_ms_.clear();
         }
         if (split_masked_ && pending_.lidar) undoMaskedSplits();
@@ -1421,6 +1438,36 @@ private:
                 auto& ok = leaf_geom_ok[src];
                 const bool late = std::abs(age) > fusion_stamp_tolerance_;
                 ok.assign(ly->second->boxes.size(), late ? 0 : 1);
+                if (late && fusion_late_leaves_static_check_ && pending_.lidar && !pending_.lidar->pts.empty()) {
+                    // voxel hash of this scan's LiDAR points (cell = the largest eps), built once per tick
+                    if (scan_hash_stamp_ != pending_.stamp) {
+                        scan_hash_.clear(); scan_hash_stamp_ = pending_.stamp;
+                        scan_cell_ = std::max(0.05, static_cast<double>(std::max(lidar_eps_.near, lidar_eps_.far)));
+                        for (const auto& q : pending_.lidar->pts) scan_hash_[cellKey(q)].push_back(q);
+                    }
+                    const SourceResult& lv = *ly->second;
+                    for (size_t li = 0; li < lv.boxes.size(); ++li) {
+                        const auto& bp = lv.box_points[li];
+                        if (bp.empty()) continue;
+                        ++late_static_tested_;
+                        const double r = (lv.boxes[li].center - origin_).head<2>().norm();
+                        const float e = lidar_eps_.at(r), e2 = e * e;
+                        size_t hit = 0;
+                        for (int pi : bp) {
+                            const Eigen::Vector3f& q = lv.pts[static_cast<size_t>(pi)];
+                            bool found = false;
+                            const long cx = static_cast<long>(std::floor(q.x() / scan_cell_)), cy = static_cast<long>(std::floor(q.y() / scan_cell_)),
+                                       cz = static_cast<long>(std::floor(q.z() / scan_cell_));
+                            for (long dx = -1; dx <= 1 && !found; ++dx) for (long dy = -1; dy <= 1 && !found; ++dy) for (long dz = -1; dz <= 1 && !found; ++dz) {
+                                const auto it = scan_hash_.find(packKey(cx + dx, cy + dy, cz + dz));
+                                if (it == scan_hash_.end()) continue;
+                                for (const auto& p : it->second) if ((p - q).squaredNorm() <= e2) { found = true; break; }
+                            }
+                            hit += found;
+                        }
+                        if (static_cast<double>(hit) >= fusion_late_leaves_static_frac_ * static_cast<double>(bp.size())) { ok[li] = 1; ++late_static_; }
+                    }
+                }
                 if (!late || !fusion_late_leaves_motion_comp_ || tracks_.empty()) continue;
                 auto comp = std::make_shared<SourceResult>(*ly->second);   // pending_ owns a shared copy: never mutate the original
                 for (size_t li = 0; li < comp->boxes.size(); ++li) {
