@@ -268,6 +268,8 @@
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
+#include <chrono>
+#include <unordered_map>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 #include <tf2/exceptions.h>
@@ -513,6 +515,10 @@ struct Track {
     std::vector<Eigen::Vector2d> shape_hull;   // track_shape_assoc: ground occupied while still (convex hull of footprints)
     std::deque<std::pair<double, double>> shape_diam_hist;   // (stamp, hull diameter): the shape is settled once it stops growing
     bool retired = false;
+    // track_shape_memory: surface points (voxel centroids, global frame) seen inside a camera FOV with a YOLO class while still
+    std::unordered_map<long long, Eigen::Vector3f> mem_vox;
+    double mem_last_add = -1.0;
+    int mem_release_ticks = 0, mem_seethru_ticks = 0;
     // inherited motion state on probation (track_inherit_motion_probation): stamp and inherited speed, < 0 = none
     double inherit_stamp = -1.0, inherit_speed = 0.0;
 };
@@ -834,6 +840,24 @@ public:
         // track_shape_settle_growth [m] over the last track_shape_settle_window [s]
         shape_settle_window_ = declare_parameter<double>("track_shape_settle_window", 1.0);
         shape_settle_growth_ = declare_parameter<double>("track_shape_settle_growth", 0.3);
+        // track_shape_memory (default off; user 3/12, after the rejected footprint association fix): a still track keeps the
+        // SURFACE it showed inside a camera FOV with a YOLO class (voxel centroids of its mask-cut points). Outside every
+        // FOV, the LiDAR pieces of this scan that lie ON that surface (>= track_shape_memory_surface_frac of their points
+        // within track_shape_memory_surface_dist of a remembered point) are merged into ONE detection, before association,
+        // whose box is the remembered shape. The memory never keeps a track alive by itself and never blocks a spawn:
+        // no piece on the surface -> the track coasts and dies as before. Released when the object moves (pieces near the
+        // shape but off its surface for 2 ticks, or the track turns dynamic) and dropped when LiDAR beams pass THROUGH
+        // the remembered surface (>= track_shape_memory_seethru_frac of its visible points, 2 ticks): the object is gone.
+        // Class-agnostic: the same rule for every class (persons rarely fragment; their surface test simply fails).
+        shape_mem_ = declare_parameter<bool>("track_shape_memory", false);
+        shape_mem_voxel_ = declare_parameter<double>("track_shape_memory_voxel", 0.2);
+        shape_mem_max_vox_ = declare_parameter<int>("track_shape_memory_max_voxels", 3000);
+        shape_mem_min_vox_ = declare_parameter<int>("track_shape_memory_min_voxels", 20);
+        shape_mem_surface_dist_ = declare_parameter<double>("track_shape_memory_surface_dist", 0.2);
+        shape_mem_surface_frac_ = declare_parameter<double>("track_shape_memory_surface_frac", 0.7);
+        shape_mem_max_age_ = declare_parameter<double>("track_shape_memory_max_age", 20.0);
+        shape_mem_seethru_frac_ = declare_parameter<double>("track_shape_memory_seethru_frac", 0.25);
+        shape_mem_cloud_topic_ = declare_parameter<std::string>("track_shape_memory_cloud_topic", "/sins/lidar/processed");
         // SIZE GATE FOR LARGE MOVERS. The size gate (track_dynamic_constrain_size) keeps an unclassified object larger
         // than the target from ever being dynamic, so a car, cart or bus outside every camera FOV is never reported as
         // moving. track_size_gate_travel_window [s] (< 0 = off): an over-sized unclassified track passes the gate when,
@@ -1365,6 +1389,10 @@ public:
         sub_clusters_ = create_subscription<sensor_msgs::msg::PointCloud2>(
             fused_clusters_topic_, rclcpp::SensorDataQoS(),
             [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg) { latest_clusters_ = msg; });
+        if (shape_mem_)
+            sub_scan_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+                shape_mem_cloud_topic_, rclcpp::SensorDataQoS(),
+                [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg) { latest_scan_ = msg; });
         sub_ = create_subscription<vision_msgs::msg::Detection3DArray>(
             "/sins/dbscan_detector/fused/detections3d", rclcpp::QoS(10),
             [this](const vision_msgs::msg::Detection3DArray::ConstSharedPtr& msg) { onFused(msg); });
@@ -2386,6 +2414,7 @@ private:
             track_ids.push_back(id);
             predicted_pos.push_back(tr.kf.pos());
         }
+        if (shape_mem_) shapeMemoryMerge(msg, points_by_det, track_ids, predicted_pos, stamp);
         if (fragment_merge_margin_ >= 0.0) mergeFragments(msg, points_by_det, track_ids, predicted_pos);
 
         const size_t nt = track_ids.size(), nd = msg->detections.size();
@@ -3079,6 +3108,13 @@ private:
                 ? pointCloudVoteRatio(pit->second, tr.prev_points, tr.kf.vel(), dt) : -1.0;
             const bool point_vote_evidence = voteRatio >= point_vote_thresh_;  // a negative (abstain) ratio never clears this
             tr.prev_points = pit != points_by_det.end() ? pit->second : std::vector<Eigen::Vector3f>{};
+            if (shape_mem_) {   // see track_shape_memory's own comment: grow only from still, classed, in-FOV views
+                const auto& dd = msg->detections[static_cast<size_t>(di)];
+                const auto& dc = dd.bbox.center.position;
+                if (tr.pub_dynamic) { if (!tr.mem_vox.empty()) { memClear(tr); ++mem_releases_; } }
+                else if (pit != points_by_det.end() && !detectionClass(dd).empty() && insideAnyCameraFov(Eigen::Vector3d(dc.x, dc.y, dc.z)))
+                    memAdd(tr, pit->second, stamp);
+            }
             if (dbg_csv_ || point_shift_min_frac_ > 0.0) pointSurfaceShift(tr, pit != points_by_det.end() ? &pit->second : nullptr, stamp);
             const bool point_shift_evidence = point_shift_min_frac_ > 0.0 && tr.dbg_pm_frac >= point_shift_min_frac_;
             const bool point_shift_vetoed = point_shift_veto_ && point_shift_min_frac_ > 0.0 && tr.dbg_pm_frac >= 0.0 &&
@@ -3943,6 +3979,167 @@ private:
     int publish_coasting_ticks_{0};
     bool publish_coasting_established_{false};
     int publish_coasting_pd_ticks_{0};
+    bool shape_mem_{false};
+    double shape_mem_voxel_{0.2}, shape_mem_surface_dist_{0.2}, shape_mem_surface_frac_{0.7}, shape_mem_max_age_{20.0}, shape_mem_seethru_frac_{0.25};
+    int shape_mem_max_vox_{3000}, shape_mem_min_vox_{20};
+    std::string shape_mem_cloud_topic_;
+    sensor_msgs::msg::PointCloud2::ConstSharedPtr latest_scan_;
+    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_scan_;
+    size_t mem_merges_ = 0, mem_pieces_ = 0, mem_releases_ = 0, mem_drops_ = 0, mem_ticks_ = 0;
+    double mem_ms_ = 0.0;
+    long long memKey(const Eigen::Vector3f& q) const {
+        const double v = shape_mem_voxel_;
+        const long x = static_cast<long>(std::floor(q.x() / v)), y = static_cast<long>(std::floor(q.y() / v)), z = static_cast<long>(std::floor(q.z() / v));
+        return ((static_cast<long long>(x) & 0x1FFFFF) << 42) | ((static_cast<long long>(y) & 0x1FFFFF) << 21) | (static_cast<long long>(z) & 0x1FFFFF);
+    }
+    // fraction of pts within shape_mem_surface_dist of a remembered surface point
+    double memSurfaceFrac(const Track& tr, const std::vector<Eigen::Vector3f>& pts) const {
+        if (pts.empty()) return 0.0;
+        const double v = shape_mem_voxel_; const float d2 = static_cast<float>(shape_mem_surface_dist_ * shape_mem_surface_dist_);
+        const int r = static_cast<int>(std::ceil(shape_mem_surface_dist_ / v));
+        size_t hit = 0;
+        for (const auto& q : pts) {
+            bool f = false;
+            for (int dx = -r; dx <= r && !f; ++dx) for (int dy = -r; dy <= r && !f; ++dy) for (int dz = -r; dz <= r && !f; ++dz) {
+                const Eigen::Vector3f qq(q.x() + static_cast<float>(dx * v), q.y() + static_cast<float>(dy * v), q.z() + static_cast<float>(dz * v));
+                const auto it = tr.mem_vox.find(memKey(qq));
+                if (it != tr.mem_vox.end() && (it->second - q).squaredNorm() <= d2) f = true;
+            }
+            hit += f;
+        }
+        return static_cast<double>(hit) / static_cast<double>(pts.size());
+    }
+    void memAdd(Track& tr, const std::vector<Eigen::Vector3f>& pts, double stamp) {
+        for (const auto& q : pts) {
+            if (static_cast<int>(tr.mem_vox.size()) >= shape_mem_max_vox_) break;
+            tr.mem_vox.emplace(memKey(q), q);
+        }
+        tr.mem_last_add = stamp;
+    }
+    void memClear(Track& tr) { tr.mem_vox.clear(); tr.mem_last_add = -1.0; tr.mem_release_ticks = tr.mem_seethru_ticks = 0; }
+    // see track_shape_memory's own comment: merge this scan's pieces lying on a remembered surface (outside every FOV)
+    void shapeMemoryMerge(vision_msgs::msg::Detection3DArray::ConstSharedPtr& msg,
+                          std::map<size_t, std::vector<Eigen::Vector3f>>& points_by_det,
+                          const std::vector<int>& track_ids, const std::vector<Eigen::Vector3d>& predicted_pos, double stamp) {
+        const auto t0 = std::chrono::steady_clock::now();
+        ++mem_ticks_;
+        const size_t nd = msg->detections.size();
+        std::vector<int> owner(nd, -1);
+        // see-through evidence from this scan: per (azimuth, elevation) bin the nearest return, seen from the LiDAR
+        std::unordered_map<long long, float> nearest;
+        const double abin = 0.4 * M_PI / 180.0, ebin = 0.5 * M_PI / 180.0;
+        auto binOf = [&](const Eigen::Vector3d& d, double& rng) {
+            rng = d.norm(); const double az = std::atan2(d.y(), d.x()), el = std::atan2(d.z(), d.head<2>().norm());
+            return (static_cast<long long>(std::floor(az / abin)) << 20) ^ static_cast<long long>(std::floor(el / ebin) + 4096);
+        };
+        const bool have_scan = latest_scan_ && lidar_tf_ok_ && std::abs(rclcpp::Time(latest_scan_->header.stamp).seconds() - stamp) < 0.2;
+        if (have_scan) {
+            sensor_msgs::PointCloud2ConstIterator<float> ix(*latest_scan_, "x"), iy(*latest_scan_, "y"), iz(*latest_scan_, "z");
+            for (; ix != ix.end(); ++ix, ++iy, ++iz) {
+                double rr; const long long k = binOf(Eigen::Vector3d(*ix, *iy, *iz) - lidar_origin_, rr);
+                auto it = nearest.find(k);
+                if (it == nearest.end() || rr < it->second) nearest[k] = static_cast<float>(rr);
+            }
+        }
+        // largest memories first
+        std::vector<size_t> order;
+        for (size_t ti = 0; ti < track_ids.size(); ++ti) order.push_back(ti);
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return tracks_.at(track_ids[a]).mem_vox.size() > tracks_.at(track_ids[b]).mem_vox.size(); });
+        std::map<int, std::vector<size_t>> merged;   // ti -> pieces
+        for (size_t ti : order) {
+            Track& tr = tracks_.at(track_ids[ti]);
+            if (tr.mem_vox.empty()) continue;
+            if (tr.pub_dynamic || stamp - tr.mem_last_add > shape_mem_max_age_) { memClear(tr); ++mem_releases_; continue; }
+            if (!tr.confirmed || static_cast<int>(tr.mem_vox.size()) < shape_mem_min_vox_ || insideAnyCameraFov(predicted_pos[ti])) continue;
+            // the object is gone: beams pass through its remembered surface
+            if (have_scan) {
+                size_t thru = 0, seen = 0;
+                for (const auto& [k, q] : tr.mem_vox) {
+                    double rr; const long long b = binOf(q.cast<double>() - lidar_origin_, rr);
+                    const auto it = nearest.find(b);
+                    if (it == nearest.end()) continue;               // no return in that direction: no evidence
+                    if (it->second < rr - 0.3) continue;              // something nearer: occluded, no evidence
+                    ++seen; if (it->second > rr + 0.5) ++thru;
+                }
+                tr.mem_seethru_ticks = (seen >= 10 && thru >= shape_mem_seethru_frac_ * static_cast<double>(seen)) ? tr.mem_seethru_ticks + 1 : 0;
+                if (tr.mem_seethru_ticks >= 2) { memClear(tr); ++mem_drops_; continue; }
+            }
+            // memory footprint (axis-aligned bounds) for the "near the shape" test
+            float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+            for (const auto& [k, q] : tr.mem_vox) { x0 = std::min(x0, q.x()); x1 = std::max(x1, q.x()); y0 = std::min(y0, q.y()); y1 = std::max(y1, q.y()); }
+            std::vector<size_t> on; bool near_off = false;
+            for (size_t di = 0; di < nd; ++di) {
+                if (owner[di] >= 0) continue;
+                const auto& c = msg->detections[di].bbox.center.position;
+                if (c.x < x0 - 0.5 || c.x > x1 + 0.5 || c.y < y0 - 0.5 || c.y > y1 + 0.5) continue;
+                const std::string cls = detectionClass(msg->detections[di]);
+                if (isDynamicClass(cls) && cls != tr.best_class) continue;
+                // a piece at another confirmed track that moves (a person by the car) is never absorbed
+                bool other = false;
+                for (size_t tj = 0; tj < track_ids.size() && !other; ++tj) {
+                    if (tj == ti) continue;
+                    const Track& o = tracks_.at(track_ids[tj]);
+                    if (o.confirmed && o.pub_dynamic && std::hypot(predicted_pos[tj].x() - c.x, predicted_pos[tj].y() - c.y) < 0.5) other = true;
+                }
+                if (other) continue;
+                const auto pit = points_by_det.find(di);
+                if (pit == points_by_det.end() || pit->second.size() < 3) continue;
+                const double f = memSurfaceFrac(tr, pit->second);
+                if (f >= shape_mem_surface_frac_) on.push_back(di);
+                else if (f < 0.3 && pit->second.size() >= 10) near_off = true;
+            }
+            // pieces at the shape but off its surface, none on it: the object moved (or was replaced)
+            tr.mem_release_ticks = (on.empty() && near_off) ? tr.mem_release_ticks + 1 : 0;
+            if (tr.mem_release_ticks >= 2) { memClear(tr); ++mem_releases_; continue; }
+            if (on.empty()) continue;
+            for (size_t di : on) owner[di] = static_cast<int>(ti);
+            merged[static_cast<int>(ti)] = on;
+        }
+        if (!merged.empty()) {
+            auto out = std::make_shared<vision_msgs::msg::Detection3DArray>();
+            out->header = msg->header;
+            std::map<size_t, std::vector<Eigen::Vector3f>> pts;
+            for (size_t di = 0; di < nd; ++di) {
+                if (owner[di] >= 0) continue;
+                const size_t k = out->detections.size(); out->detections.push_back(msg->detections[di]);
+                const auto pit = points_by_det.find(di); if (pit != points_by_det.end()) pts[k] = pit->second;
+            }
+            for (const auto& [ti, pieces] : merged) {
+                const Track& tr = tracks_.at(track_ids[static_cast<size_t>(ti)]);
+                // the published box is the remembered shape: minimum-area rectangle of its footprint, its height range
+                std::vector<Eigen::Vector2d> fp; float z0 = 1e9f, z1 = -1e9f;
+                for (const auto& [k, q] : tr.mem_vox) { fp.emplace_back(q.x(), q.y()); z0 = std::min(z0, q.z()); z1 = std::max(z1, q.z()); }
+                const auto h = convexHull(fp);
+                double best_a = 1e18, byaw = 0.0, bcx = 0.0, bcy = 0.0, bl = 0.0, bw = 0.0;
+                for (size_t i = 0; i < h.size(); ++i) {
+                    const Eigen::Vector2d e = (h[(i + 1) % h.size()] - h[i]); if (e.norm() < 1e-6) continue;
+                    const Eigen::Vector2d u = e.normalized(), w(-u.y(), u.x());
+                    double a0 = 1e18, a1 = -1e18, b0 = 1e18, b1 = -1e18;
+                    for (const auto& q : h) { const double a = q.dot(u), b = q.dot(w); a0 = std::min(a0, a); a1 = std::max(a1, a); b0 = std::min(b0, b); b1 = std::max(b1, b); }
+                    if ((a1 - a0) * (b1 - b0) < best_a) {
+                        best_a = (a1 - a0) * (b1 - b0); byaw = std::atan2(u.y(), u.x());
+                        const Eigen::Vector2d c = u * (0.5 * (a0 + a1)) + w * (0.5 * (b0 + b1)); bcx = c.x(); bcy = c.y(); bl = a1 - a0; bw = b1 - b0;
+                    }
+                }
+                vision_msgs::msg::Detection3D d = msg->detections[pieces.front()];
+                d.bbox.center.position.x = bcx; d.bbox.center.position.y = bcy; d.bbox.center.position.z = 0.5 * (z0 + z1);
+                d.bbox.center.orientation.x = 0.0; d.bbox.center.orientation.y = 0.0;
+                d.bbox.center.orientation.z = std::sin(0.5 * byaw); d.bbox.center.orientation.w = std::cos(0.5 * byaw);
+                d.bbox.size.x = std::max(0.1, bl + shape_mem_voxel_); d.bbox.size.y = std::max(0.1, bw + shape_mem_voxel_);
+                d.bbox.size.z = std::max(0.1, static_cast<double>(z1 - z0) + shape_mem_voxel_);
+                const size_t k = out->detections.size(); out->detections.push_back(d);
+                auto& v = pts[k];
+                for (size_t di : pieces) { const auto pit = points_by_det.find(di); if (pit != points_by_det.end()) v.insert(v.end(), pit->second.begin(), pit->second.end()); }
+                ++mem_merges_; mem_pieces_ += pieces.size();
+            }
+            msg = out;
+            points_by_det.swap(pts);
+        }
+        mem_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (mem_ticks_ % 200 == 0)
+            RCLCPP_INFO(get_logger(), "shape memory: %zu merges (%zu pieces), %zu released (moved/aged), %zu dropped (see-through), %.3f ms/tick",
+                        mem_merges_, mem_pieces_, mem_releases_, mem_drops_, mem_ms_ / static_cast<double>(mem_ticks_));
+    }
     bool shape_assoc_{false};
     double shape_assoc_margin_{0.3}, shape_assoc_max_length_{12.0}, shape_settle_window_{1.0}, shape_settle_growth_{0.3};
     size_t shape_in_matches_ = 0, shape_hull_resets_ = 0, pd_coast_pubs_ = 0;
