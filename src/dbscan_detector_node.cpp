@@ -123,6 +123,10 @@ struct Stats {
 class DbscanDetectorNode : public rclcpp::Node {
 public:
     DbscanDetectorNode() : Node("dbscan_detector_node") {
+        // dbscan_csr_threads (0 = off, the reference implementation): exact-output fast DBSCAN on this many threads (see
+        // sins/cluster_obb.hpp FAST PATH). dbscan_csr_verify: run both, log mismatching calls (expected 0) and both times.
+        sins::dbscanCsrThreads() = static_cast<int>(declare_parameter<int64_t>("dbscan_csr_threads", 0));
+        sins::dbscanCsrVerify() = declare_parameter<bool>("dbscan_csr_verify", false);
         global_frame_ = declare_parameter<std::string>("global_frame", "odom");
         camera_names_ = declare_parameter<std::vector<std::string>>("camera_names", {"front_camera", "back_camera"});
         lidar_topic_ = declare_parameter<std::string>("lidar_topic", "/sins/lidar/processed");
@@ -778,6 +782,12 @@ private:
     }
 
     void onLidar(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& lidar) {
+        if (sins::dbscanCsrVerify() && sins::dbscanCsrThreads() > 0 && ++csr_log_ticks_ % 100 == 0) {
+            auto& st = sins::dbscanVerifyStats();
+            const long c = st.calls.load();
+            RCLCPP_INFO(get_logger(), "dbscan csr verify: %ld calls, %ld mismatching (total) | mean per call: reference %.2f ms, fast %.2f ms",
+                        c, st.mismatches.load(), c ? st.ref_us.load() / 1000.0 / c : 0.0, c ? st.fast_us.load() / 1000.0 / c : 0.0);
+        }
         auto res = std::make_shared<SourceResult>(cluster(lidar, lidar_eps_, lidar_min_points_, origin_, yaw_only_, max_extent_,
                                                           max_volume_, min_volume_, floor_planes_, split_));
         lidar_pub_->publish(toDetections("lidar", res->boxes, lidar->header));
@@ -822,6 +832,7 @@ private:
     bool fragment_merge_vehicle_anchor_{false};
     double fragment_merge_vehicle_max_width_{2.8};
     size_t scale_merges_ = 0, scale_merge_ticks_ = 0;
+    size_t csr_log_ticks_ = 0;
     bool occlusion_edge_check_{false};
     double occlusion_edge_min_angle_deg_{1.0}, occlusion_edge_range_margin_{0.5};
     size_t occ_ticks_ = 0, occ_objects_ = 0, occ_both_ = 0;
