@@ -531,6 +531,15 @@ struct Grave {
     Track tr;
 };
 
+// A track with a movable YOLO class that just died, kept for track_exit_class_heir_age s (see the parameter's own comment).
+struct ClassGrave {
+    double last_obs_stamp;
+    Eigen::Vector3d last_obs;
+    geometry_msgs::msg::Vector3 size;
+    std::string cls;
+    int id;
+};
+
 // Kuhn's algorithm augmenting-path search — mirrors jo_detector's own tryAugmentDetectionMatch/
 // assignMatchesGlobally: candidates arrive best-score-first, each detection tries its candidate tracks in that
 // order and steals one from a worse-matched detection if needed.
@@ -977,6 +986,16 @@ public:
         // inherited state (dynamic streak/history, speed history, consistency history, velocity) is dropped and the
         // track has to earn its motion like any new one.
         inherit_size_check_ = declare_parameter<bool>("track_inherit_motion_size_check", false);
+        // EXIT CLASS HEIR (track_exit_class_heir_dist [m], < 0 = off; 7/12, post paper-v2). A track that carries a movable
+        // YOLO class and is lost after leaving the camera FOV (unmatched, coasting or just dead) is often replaced by a NEW
+        // track born on the same object, which has no class and is therefore held static (CODa: 7-27% of the exit losses,
+        // jo_sim limitations_5dec.md). Here a new track that is born OUTSIDE every camera FOV, from a detection without a
+        // class, within this distance of the last observed position of such a track, at most track_exit_class_heir_age s
+        // after that observation and passing the outside-FOV size gate, inherits ONLY the class (so it can be PD instead
+        // of static). Association, identity, motion state and confirmation are untouched (unlike track_reacquire_radius).
+        // An alive donor is retired so the object is not reported twice. Class-agnostic: the class comes from the camera.
+        exit_class_heir_dist_ = declare_parameter<double>("track_exit_class_heir_dist", -1.0);
+        exit_class_heir_age_ = declare_parameter<double>("track_exit_class_heir_age", 2.0);
         inherit_probation_ = declare_parameter<double>("track_inherit_motion_probation", -1.0);
         inherit_probation_ratio_ = declare_parameter<double>("track_inherit_motion_probation_ratio", 0.5);
         // OUT-OF-FOV RE-ACQUISITION (track_reacquire_radius, < 0 = off; 27/11, post paper-v1). After the global
@@ -2326,6 +2345,8 @@ private:
                     med(0), mx(0), med(1), mx(1), med(2), mx(2), med(3), mx(3), med(4), mx(4), med(5), mx(5), med(6));
         if (inherit_motion_dist_ >= 0.0)
             RCLCPP_INFO(get_logger(), "inherited motion: %zu heirs, %zu revoked on probation (total)", inherit_count_, inherit_revoked_);
+        if (exit_class_heir_dist_ >= 0.0)
+            RCLCPP_INFO(get_logger(), "exit class heirs: %d new tracks took a lost track's class (total)", exit_class_heirs_);
         if (class_anchor_carrier_)
             RCLCPP_INFO(get_logger(), "class anchors: %zu, erased as the carrier left %zu, transfers blocked by a live carrier %zu (total)",
                         class_anchors_.size(), anchor_carrier_left_, anchor_carrier_blocked_);
@@ -3430,6 +3451,39 @@ private:
                     ++proof_inherits_;
                 }
             }
+            if (exit_class_heir_dist_ >= 0.0 && tr.best_class.empty() && detectionClass(d).empty() &&
+                !insideAnyCameraFov(Eigen::Vector3d(d.bbox.center.position.x, d.bbox.center.position.y, d.bbox.center.position.z))) {
+                const auto& c = d.bbox.center.position;   // see track_exit_class_heir_dist's own comment
+                double best = exit_class_heir_dist_;
+                Track* donor = nullptr; const ClassGrave* gdonor = nullptr;
+                for (size_t ti = 0; ti < nt; ++ti) {
+                    Track& o = tracks_.at(track_ids[ti]);
+                    if (track_to_det[ti] >= 0 || !o.confirmed || o.retired || !isDynamicClass(o.best_class)) continue;
+                    const double age = stamp - o.last_obs_stamp;
+                    if (age < 0.0 || age > exit_class_heir_age_) continue;
+                    if (relSizeDiff(o.size, d.bbox.size, min_size_diff_floor_) >= outside_fov_max_size_diff_) continue;
+                    const double dist = std::hypot(o.last_obs.x - c.x, o.last_obs.y - c.y);
+                    if (dist < best) { best = dist; donor = &o; gdonor = nullptr; }
+                }
+                for (const auto& g : class_graves_) {
+                    const double age = stamp - g.last_obs_stamp;
+                    if (age < 0.0 || age > exit_class_heir_age_) continue;
+                    if (relSizeDiff(g.size, d.bbox.size, min_size_diff_floor_) >= outside_fov_max_size_diff_) continue;
+                    const double dist = std::hypot(g.last_obs.x() - c.x, g.last_obs.y() - c.y);
+                    if (dist < best) { best = dist; donor = nullptr; gdonor = &g; }
+                }
+                if (donor || gdonor) {
+                    const std::string cls = donor ? donor->best_class : gdonor->cls;
+                    const int src_id = donor ? donor->id : gdonor->id;
+                    tr.best_class = cls;
+                    tr.class_votes[cls] = 1;
+                    ++exit_class_heirs_;
+                    RCLCPP_INFO(get_logger(), "exit class heir: #%d inherits class '%s' from %s #%d (%.2f m)", tr.id,
+                                    cls.c_str(), donor ? "unmatched" : "dead", src_id, best);
+                    if (donor) { donor->retired = true; donor->missed_in_a_row = 1 << 20; }
+                    else class_graves_.erase(class_graves_.begin() + (gdonor - &class_graves_.front()));
+                }
+            }
             tracks_.emplace(tr.id, std::move(tr));
         }
 
@@ -3448,6 +3502,12 @@ private:
                 RCLCPP_INFO(get_logger(), "[lifecycle] delete #%d cls='%s' hits=%d missed=%d/%d stationary=%d/%d", it->first,
                             it->second.best_class.c_str(), it->second.hits, it->second.missed_in_a_row, effective_max_missed,
                             it->second.stationary_ticks, track_stationary_max_ticks_);
+            if (dead && exit_class_heir_dist_ >= 0.0 && isDynamicClass(it->second.best_class) && !it->second.retired &&
+                it->second.confirmed) {
+                const auto& lo = it->second.last_obs;
+                class_graves_.push_back(ClassGrave{it->second.last_obs_stamp, Eigen::Vector3d(lo.x, lo.y, lo.z), it->second.size,
+                                                   it->second.best_class, it->first});
+            }
             if (dead && isDynamicClass(it->second.best_class)) {
                 const int dead_id = it->first;
                 const std::string dead_class = it->second.best_class;
@@ -3461,6 +3521,9 @@ private:
             graves_.pop_front();
         while (!proof_graves_.empty() && (stamp - proof_graves_.front().stamp > travel_proof_inherit_age_ || stamp < proof_graves_.front().stamp))
             proof_graves_.pop_front();
+        while (!class_graves_.empty() && (stamp - class_graves_.front().last_obs_stamp > exit_class_heir_age_ ||
+                                          stamp < class_graves_.front().last_obs_stamp))
+            class_graves_.pop_front();
 
         if (motion_group_ticks_ > 0) updateMotionGroups(matched_ids);
         tickMark(5);
@@ -4074,6 +4137,9 @@ private:
     double inherit_probation_{-1.0}, inherit_probation_ratio_{0.5};
     size_t inherit_count_{0}, inherit_revoked_{0};
     std::deque<Grave> graves_;
+    double exit_class_heir_dist_{-1.0}, exit_class_heir_age_{2.0};
+    std::deque<ClassGrave> class_graves_;
+    int exit_class_heirs_{0};
     bool disocclusion_person_exempt_{false};
     std::pair<double, double> disocclusion_person_speed_{0.8, 2.2}, disocclusion_person_height_{1.0, 1.9},
                               disocclusion_person_footprint_{0.3, 0.9};
