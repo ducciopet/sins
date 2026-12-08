@@ -273,6 +273,10 @@ public:
         // on time the leaf is never late and nothing changes.
         fusion_late_leaves_motion_comp_ = declare_parameter<bool>("fusion_late_leaves_motion_comp", false);
         fusion_late_leaves_track_radius_ = declare_parameter<double>("fusion_late_leaves_track_radius", 1.5);
+        // true (with fusion_late_leaves_motion_comp): a late leaf is moved only when ONE track lies within
+        // fusion_late_leaves_track_radius of it. In a group the nearest track may be another person, and moving the leaf
+        // with the wrong velocity cuts the wrong cluster: with two or more tracks nearby the leaf keeps the class-only rule.
+        fusion_late_leaves_unique_track_ = declare_parameter<bool>("fusion_late_leaves_unique_track", false);
         tracks_topic_ = declare_parameter<std::string>("tracks_topic", "/sins/tracker/tracks");
         // true: a refining leaf (iou association) also absorbs the OTHER unclaimed fused objects that lie inside it
         // (>= camera_min_points and >= yolo_refine_merge_min_inside of their points within the leaf box + margin)
@@ -822,6 +826,8 @@ private:
     size_t late_class_only_ = 0;   // late leaves that gave their class without a geometric cut (diagnostic)
     bool fusion_late_leaves_motion_comp_{false};
     double fusion_late_leaves_track_radius_{1.5};
+    bool fusion_late_leaves_unique_track_{false};
+    size_t late_ambiguous_ = 0;   // late leaves left class-only because 2+ tracks were within the radius (diagnostic)
     std::string tracks_topic_;
     bool yolo_refine_merge_fragments_{false};
     bool split_masked_{false};
@@ -1185,8 +1191,8 @@ private:
         if (late_leaf_age_ms_.size() >= 100) {
             std::sort(late_leaf_age_ms_.begin(), late_leaf_age_ms_.end());
             RCLCPP_INFO(get_logger(), "fused leaves: scan - leaf stamp median %.1f ms, p90 %.1f ms (100 leaf sets); late leaves class-only so far: %zu, "
-                        "motion-compensated: %zu; fragments merged into a leaf: %zu",
-                        late_leaf_age_ms_[50], late_leaf_age_ms_[90], late_class_only_, late_compensated_, fragments_merged_);
+                        "motion-compensated: %zu (ambiguous, left class-only: %zu); fragments merged into a leaf: %zu",
+                        late_leaf_age_ms_[50], late_leaf_age_ms_[90], late_class_only_, late_compensated_, late_ambiguous_, fragments_merged_);
             late_leaf_age_ms_.clear();
         }
         if (split_masked_ && pending_.lidar) undoMaskedSplits();
@@ -1440,12 +1446,15 @@ private:
                     const double t_img = ls->second;
                     double best_d = fusion_late_leaves_track_radius_;
                     const TrackState* bt = nullptr;
+                    int n_near = 0;
                     for (const auto& t : tracks_) {
                         const Eigen::Vector3d p = t.pos - t.vel * (tracks_stamp_ - t_img);
                         const double d = (p - lc).head<2>().norm();
+                        if (d < fusion_late_leaves_track_radius_) ++n_near;
                         if (d < best_d) { best_d = d; bt = &t; }
                     }
                     if (!bt) continue;   // unknown motion: class only
+                    if (fusion_late_leaves_unique_track_ && n_near > 1) { ++late_ambiguous_; continue; }   // ambiguous: class only
                     const Eigen::Vector3d sh(bt->vel.x() * age, bt->vel.y() * age, 0.0);   // horizontal motion only
                     comp->boxes[li].center += sh;
                     for (int pi : comp->box_points[li]) comp->pts[static_cast<size_t>(pi)] += sh.cast<float>();
