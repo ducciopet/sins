@@ -444,6 +444,19 @@ public:
         camera_pose_at_stamp_ = this->declare_parameter("camera_pose_at_stamp", false);
         yolo_leaf_sync_ = this->declare_parameter("yolo_leaf_sync", false);
         yolo_leaf_sync_tol_ = this->declare_parameter("yolo_leaf_sync_tol", 0.07);
+        // true: with yolo_leaf_sync and the mask method, a waiting depth frame needs the mask of ITS OWN detection (the
+        // one nearest its stamp), not the mask of the newest detection. When the masks (3.7 MB each) reach the node
+        // later than the next detection, the newest detection's mask is never there: no frame was ever decidable, the
+        // queue stayed at its 4-frame cap and every leaf was built ~400 ms late on a detection 200 ms away (seen in
+        // 13 of 108 lab runs on the lab PC, and in every run when the detections are published earlier). A mask that
+        // can no longer come (a newer one is already here) does not block either. The waiting queue is capped at 2
+        // frames instead of 4 (a frame normally waits ~16 ms; 2 frames = 200 ms at 10 Hz). Default false = paper-v2.
+        yolo_leaf_sync_own_mask_ = this->declare_parameter("yolo_leaf_sync_own_mask", false);
+        // true: the YOLO instance masks are received RELIABLY (keep last 3) instead of best effort. A mask is a 3.7 MB
+        // image at up to 30 Hz: best effort drops the whole image when one fragment is lost, and under load the masks
+        // stopped arriving for seconds while the detections kept coming (the leaves of those frames are then lost).
+        // Default false = paper-v2.
+        yolo_mask_reliable_ = this->declare_parameter("yolo_mask_reliable", false);
         // semantic leaves also for a camera fed by an aligned-depth IMAGE (processAlignedDepth); before, only the
         // native-cloud path built them, so such a camera never produced any (default false = previous behaviour)
         yolo_leaf_aligned_path_ = this->declare_parameter("yolo_leaf_aligned_path", false);
@@ -897,6 +910,8 @@ private:
     Eigen::Matrix4d T_global_base_latest_{Eigen::Matrix4d::Identity()};
     bool camera_pose_at_stamp_{false}, yolo_leaf_sync_{false}, yolo_leaf_aligned_path_{false}, depth_trigger_early_{false};
     double yolo_leaf_sync_tol_{0.07};
+    bool yolo_leaf_sync_own_mask_{false};
+    bool yolo_mask_reliable_{false};
     std::deque<std::pair<double, Eigen::Matrix4d>> pose_hist_;   // (stamp, T_global_base) of the last LiDAR-synced poses
 
     // T_global_base at time t (camera_pose_at_stamp): interpolation between the two bracketing LiDAR-synced poses
@@ -1020,7 +1035,7 @@ private:
         }
         if (!cam->yolo_mask_topic.empty()) {
             cam->sub_yolo_mask = this->create_subscription<sensor_msgs::msg::Image>(
-                cam->yolo_mask_topic, rclcpp::SensorDataQoS(),
+                cam->yolo_mask_topic, yolo_mask_reliable_ ? rclcpp::QoS(3).reliable() : rclcpp::SensorDataQoS(),
                 [this, cam](const sensor_msgs::msg::Image::ConstSharedPtr& msg) {
                     cam->yolo_mask_ring.push_back(msg);
                     while (cam->yolo_mask_ring.size() > 6) cam->yolo_mask_ring.pop_front();
@@ -2032,9 +2047,24 @@ private:
             // before it (the next detection, at least one period later, cannot be nearer)
             const double half_period = 0.5 * minPeriod(cam.yolo_ring);
             const bool det_ok = newest_det >= t - 1e-4 || (half_period > 0.0 && t - newest_det <= half_period);
-            const bool mask_ok = yolo_leaf_method_ != "mask" || newest_mask >= newest_det - 1e-4;   // the newest detection's mask is here too
+            bool mask_ok = yolo_leaf_method_ != "mask" || newest_mask >= newest_det - 1e-4;   // the newest detection's mask is here too
+            if (yolo_leaf_sync_own_mask_ && yolo_leaf_method_ == "mask") {
+                // the mask of the detection this frame will use (nearest in stamp), or a newer mask (that one was lost)
+                double chosen = -1e18, gap = 1e18;
+                for (const auto& d : cam.yolo_ring) {
+                    const double g = std::abs(stampSec(d->header.stamp) - t);
+                    if (g < gap) { gap = g; chosen = stampSec(d->header.stamp); }
+                }
+                bool have = false;
+                for (const auto& m : cam.yolo_mask_ring) if (std::abs(stampSec(m->header.stamp) - chosen) < 1e-3) have = true;
+                mask_ok = have || newest_mask > chosen + 1e-3;
+            }
             const bool yolo_dead = newest_det < t - 1.0 && stampSec(cam.pending_leaf_frames.back().stamp) - t >= 0.0;
-            if (!(det_ok && mask_ok) && !yolo_dead && cam.pending_leaf_frames.size() <= 4) break;
+            if (!(det_ok && mask_ok) && !yolo_dead && cam.pending_leaf_frames.size() <= (yolo_leaf_sync_own_mask_ ? 2 : 4)) break;
+            if (!(det_ok && mask_ok) && !yolo_dead)
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                    "[%s] leaf sync: frame forced out of a full queue (%zu waiting): det_ok %d mask_ok %d, frame - newest det %.0f ms, newest det - newest mask %.0f ms",
+                    cam.name.c_str(), cam.pending_leaf_frames.size(), det_ok, mask_ok, (t - newest_det) * 1000.0, (newest_det - newest_mask) * 1000.0);
             double best = 1e18;
             for (const auto& d : cam.yolo_ring) best = std::min(best, std::abs(stampSec(d->header.stamp) - t));
             if (best < 1.0) {
