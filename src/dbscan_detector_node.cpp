@@ -273,6 +273,15 @@ public:
         // on time the leaf is never late and nothing changes.
         fusion_late_leaves_motion_comp_ = declare_parameter<bool>("fusion_late_leaves_motion_comp", false);
         fusion_late_leaves_track_radius_ = declare_parameter<double>("fusion_late_leaves_track_radius", 1.5);
+        // true: "retro fusion" of late leaves. A leaf built from the image of the PREVIOUS scan (it arrives ~40 ms after
+        // that scan was fused) is matched to that scan's own clusters, kept in memory: same instant, exact alignment, the
+        // leaf's points select exactly the object's points (as an on-time leaf does). Each leaf-selected part, and the rest
+        // of its cluster, gives a seed (its horizontal centroid). On the current scan, a cluster whose footprint (grown by
+        // yolo_refine_margin) holds two or more seeds is split by assigning every point to the nearest seed: neighbours
+        // the LiDAR sees as one cluster are separated by the mask of the scan before. No leaf is moved with a velocity
+        // (people move ~15 cm in 100 ms, less than the distance between two of them); no wait, so no added latency.
+        // The leaf-selected parts get the leaf's class. Default off = paper-v2.
+        fusion_retro_leaves_ = declare_parameter<bool>("fusion_retro_leaves", false);
         tracks_topic_ = declare_parameter<std::string>("tracks_topic", "/sins/tracker/tracks");
         // true: a refining leaf (iou association) also absorbs the OTHER unclaimed fused objects that lie inside it
         // (>= camera_min_points and >= yolo_refine_merge_min_inside of their points within the leaf box + margin)
@@ -821,6 +830,9 @@ private:
     std::vector<double> late_leaf_age_ms_;
     size_t late_class_only_ = 0;   // late leaves that gave their class without a geometric cut (diagnostic)
     bool fusion_late_leaves_motion_comp_{false};
+    bool fusion_retro_leaves_{false};
+    struct RetroScan { double stamp = -1.0; std::vector<std::vector<Eigen::Vector3f>> objs; } retro_prev_;
+    size_t retro_seeded_leaves_ = 0, retro_splits_ = 0, retro_parts_ = 0;   // diagnostics
     double fusion_late_leaves_track_radius_{1.5};
     std::string tracks_topic_;
     bool yolo_refine_merge_fragments_{false};
@@ -1185,8 +1197,9 @@ private:
         if (late_leaf_age_ms_.size() >= 100) {
             std::sort(late_leaf_age_ms_.begin(), late_leaf_age_ms_.end());
             RCLCPP_INFO(get_logger(), "fused leaves: scan - leaf stamp median %.1f ms, p90 %.1f ms (100 leaf sets); late leaves class-only so far: %zu, "
-                        "motion-compensated: %zu; fragments merged into a leaf: %zu",
-                        late_leaf_age_ms_[50], late_leaf_age_ms_[90], late_class_only_, late_compensated_, fragments_merged_);
+                        "motion-compensated: %zu; fragments merged into a leaf: %zu; retro: %zu seeded leaves, %zu clusters split into %zu parts",
+                        late_leaf_age_ms_[50], late_leaf_age_ms_[90], late_class_only_, late_compensated_, fragments_merged_,
+                        retro_seeded_leaves_, retro_splits_, retro_parts_);
             late_leaf_age_ms_.clear();
         }
         if (split_masked_ && pending_.lidar) undoMaskedSplits();
@@ -1400,6 +1413,120 @@ private:
                 }
             }
 
+        // ---- RETRO FUSION of late leaves (fusion_retro_leaves): see the parameter's comment ----
+        std::set<std::pair<size_t, size_t>> retro_used;   // (camera, leaf) consumed here: skipped by the refinement below
+        if (fusion_retro_leaves_ && yolo_refine_enabled_) {
+            struct Seed { Eigen::Vector2d c; int leaf_cam = -1; int leaf = -1; };   // leaf_cam -1 = rest of a cluster
+            std::vector<Seed> seeds;
+            const double e = yolo_refine_margin_;
+            auto key = [e](const Eigen::Vector3f& q, int dx, int dy, int dz) {
+                const long long ix = static_cast<long long>(std::floor(q.x() / e)) + dx, iy = static_cast<long long>(std::floor(q.y() / e)) + dy,
+                                iz = static_cast<long long>(std::floor(q.z() / e)) + dz;
+                return (ix * 73856093LL) ^ (iy * 19349663LL) ^ (iz * 83492791LL);
+            };
+            auto centroid2 = [](const std::vector<Eigen::Vector3f>& v) {
+                Eigen::Vector2d c = Eigen::Vector2d::Zero();
+                for (const auto& q : v) c += q.head<2>().cast<double>();
+                return Eigen::Vector2d(c / static_cast<double>(std::max<size_t>(1, v.size())));
+            };
+            // per previous object: which of its points any retro leaf selected
+            std::map<size_t, std::vector<char>> taken;
+            for (size_t k = 0; k < camera_names_.size() && retro_prev_.stamp > 0.0; ++k) {
+                const std::string src = camera_names_[k] + "_yolo";
+                const auto ly = pending_.cams.find(src);
+                const auto ls = pending_.cam_stamp.find(src);
+                if (ly == pending_.cams.end() || !ly->second || ls == pending_.cam_stamp.end()) continue;
+                if (pending_.stamp - ls->second <= fusion_stamp_tolerance_) continue;               // on time: normal refinement
+                if (std::abs(ls->second - retro_prev_.stamp) > fusion_stamp_tolerance_) continue;   // not from the kept scan
+                const SourceResult& leaves = *ly->second;
+                for (size_t li = 0; li < leaves.boxes.size(); ++li) {
+                    std::unordered_map<long long, std::vector<Eigen::Vector3f>> grid;
+                    for (int pi : leaves.box_points[li]) { const auto& q = leaves.pts[static_cast<size_t>(pi)]; grid[key(q, 0, 0, 0)].push_back(q); }
+                    auto shared = [&](const Eigen::Vector3f& q) {
+                        for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy) for (int dz = -1; dz <= 1; ++dz) {
+                            const auto it = grid.find(key(q, dx, dy, dz));
+                            if (it == grid.end()) continue;
+                            for (const auto& l : it->second) if ((l - q).squaredNorm() <= e * e) return true;
+                        }
+                        return false;
+                    };
+                    size_t best_n = 0; int best = -1; std::vector<char> best_m;
+                    for (size_t oi = 0; oi < retro_prev_.objs.size(); ++oi) {
+                        const auto& op = retro_prev_.objs[oi];
+                        std::vector<char> m(op.size(), 0); size_t n = 0;
+                        for (size_t q = 0; q < op.size(); ++q) if (shared(op[q])) { m[q] = 1; ++n; }
+                        if (n > best_n) { best_n = n; best = static_cast<int>(oi); best_m = std::move(m); }
+                    }
+                    if (best < 0 || static_cast<int>(best_n) < camera_min_points_) continue;
+                    std::vector<Eigen::Vector3f> part;
+                    const auto& op = retro_prev_.objs[static_cast<size_t>(best)];
+                    auto& tk = taken[static_cast<size_t>(best)];
+                    if (tk.empty()) tk.assign(op.size(), 0);
+                    for (size_t q = 0; q < op.size(); ++q) if (best_m[q]) { part.push_back(op[q]); tk[q] = 1; }
+                    seeds.push_back({centroid2(part), static_cast<int>(k), static_cast<int>(li)});
+                    ++retro_seeded_leaves_;
+                }
+            }
+            for (const auto& [oi, tk] : taken) {   // the rest of each cluster a leaf selected from: one more seed
+                std::vector<Eigen::Vector3f> rest;
+                for (size_t q = 0; q < tk.size(); ++q) if (!tk[q]) rest.push_back(retro_prev_.objs[oi][q]);
+                if (static_cast<int>(rest.size()) >= lidar_min_points_) seeds.push_back({centroid2(rest), -1, -1});
+            }
+            // split every current cluster holding two or more seeds (nearest seed per point)
+            std::vector<Fused> added;
+            for (auto& o : fused) {
+                if (o.pts.empty()) continue;
+                const Eigen::Matrix3d R = o.box.rotation.toRotationMatrix().transpose();
+                std::vector<size_t> in;
+                for (size_t si = 0; si < seeds.size(); ++si) {
+                    const Eigen::Vector3d d = R * (Eigen::Vector3d(seeds[si].c.x(), seeds[si].c.y(), o.box.center.z()) - o.box.center);
+                    if (std::abs(d.x()) <= 0.5 * o.box.size.x() + e && std::abs(d.y()) <= 0.5 * o.box.size.y() + e) in.push_back(si);
+                }
+                if (in.size() < 2) continue;
+                std::vector<std::vector<Eigen::Vector3f>> parts(in.size());
+                for (const auto& q : o.pts) {
+                    size_t bi = 0; double bd = std::numeric_limits<double>::max();
+                    for (size_t j = 0; j < in.size(); ++j) {
+                        const double d = (q.head<2>().cast<double>() - seeds[in[j]].c).squaredNorm();
+                        if (d < bd) { bd = d; bi = j; }
+                    }
+                    parts[bi].push_back(q);
+                }
+                std::vector<Fused> out; bool ok = true;
+                for (size_t j = 0; j < in.size() && ok; ++j) {
+                    const Seed& sd = seeds[in[j]];
+                    const int minp = sd.leaf_cam >= 0 ? camera_min_points_ : lidar_min_points_;
+                    if (static_cast<int>(parts[j].size()) < minp) { ok = false; break; }
+                    std::vector<int> idx(parts[j].size()); std::iota(idx.begin(), idx.end(), 0);
+                    Eigen::Vector3d c = Eigen::Vector3d::Zero();
+                    for (const auto& q : parts[j]) c += q.cast<double>();
+                    c /= static_cast<double>(parts[j].size());
+                    Obb b = obf::computeObb(parts[j], idx, yaw_only_, yaw_only_ ? localUp(floor_planes_, c) : Eigen::Vector3d::UnitZ());
+                    if (!boxOk(b, parts[j])) { ok = false; break; }
+                    Fused f{b, std::move(parts[j]), o.mask};
+                    if (sd.leaf_cam >= 0) {
+                        const SourceResult& lv = *pending_.cams.at(camera_names_[static_cast<size_t>(sd.leaf_cam)] + "_yolo");
+                        f.yolo_refined = true;
+                        f.yolo_class = lv.box_class[static_cast<size_t>(sd.leaf)];
+                        f.yolo_track_id = lv.box_track_id[static_cast<size_t>(sd.leaf)];
+                    }
+                    out.push_back(std::move(f));
+                }
+                if (!ok) continue;   // an implausible part: keep the cluster whole (the leaf falls back to the class-only rule)
+                for (size_t j = 0; j < in.size(); ++j)
+                    if (seeds[in[j]].leaf_cam >= 0) retro_used.insert({static_cast<size_t>(seeds[in[j]].leaf_cam), static_cast<size_t>(seeds[in[j]].leaf)});
+                ++retro_splits_; retro_parts_ += out.size();
+                o = std::move(out[0]);
+                for (size_t j = 1; j < out.size(); ++j) added.push_back(std::move(out[j]));
+            }
+            for (auto& a : added) fused.push_back(std::move(a));
+        }
+        if (fusion_retro_leaves_) {   // keep this scan's clusters for the leaves of its own image, which arrive later
+            retro_prev_.stamp = pending_.stamp;
+            retro_prev_.objs.clear();
+            for (const auto& f : fused) retro_prev_.objs.push_back(f.pts);
+        }
+
         // ---- YOLO REFINEMENT (never enlarges a box) ----
         // Each YOLO leaf (the depth points of a detection, foreground only) is a REGION PRIOR: the fused object that overlaps it most
         // is cut to the points that fall inside the leaf's oriented box (plus yolo_refine_margin). Those points become the
@@ -1471,6 +1598,7 @@ private:
 
             for (const auto& ref : leaf_refs) {
                 const size_t k = ref.k, li = ref.li;
+                if (retro_used.count({k, li})) { ++refined; continue; }   // already applied by the retro fusion
                 {
                     const auto ly = pending_.cams.find(camera_names_[k] + "_yolo");
                     const SourceResult& leaves = *ly->second;
