@@ -715,7 +715,9 @@ private:
         std::deque<sensor_msgs::msg::Image::ConstSharedPtr> yolo_mask_ring;
         rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_semantic_leaves;
         // yolo_leaf_sync: depth frames whose leaves wait for the YOLO detections of their own instant
-        struct PendingLeafFrame { pcl::PointCloud<pcl::PointXYZ> cloud; builtin_interfaces::msg::Time stamp; std::string frame_id; bool is_native; };
+        struct PendingLeafFrame { pcl::PointCloud<pcl::PointXYZ> cloud; builtin_interfaces::msg::Time stamp; std::string frame_id; bool is_native;
+                                 std::chrono::steady_clock::time_point queued = std::chrono::steady_clock::now(); };
+        std::vector<double> leaf_wait_ms, leaf_build_ms;   // timing diagnostic of the leaf sync (wait for YOLO, build+publish)
         std::deque<PendingLeafFrame> pending_leaf_frames;
         std::vector<double> leaf_dt_ms;   // |depth - detection| stamp gap of the leaves built (diagnostic)
     };
@@ -2046,7 +2048,16 @@ private:
                     cam.leaf_dt_ms.clear();
                 }
             }
+            const auto tb = std::chrono::steady_clock::now();
             publishSemanticLeaves(cam, f.cloud, f.stamp, f.frame_id, f.is_native);
+            cam.leaf_wait_ms.push_back(std::chrono::duration<double, std::milli>(tb - f.queued).count());
+            cam.leaf_build_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count());
+            if (cam.leaf_wait_ms.size() >= 100) {
+                auto med = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+                RCLCPP_INFO(this->get_logger(), "[%s] leaf timing (median of 100): depth frame waited %.1f ms for its YOLO detections/mask, leaves built+published in %.1f ms",
+                            cam.name.c_str(), med(cam.leaf_wait_ms), med(cam.leaf_build_ms));
+                cam.leaf_wait_ms.clear(); cam.leaf_build_ms.clear();
+            }
             cam.pending_leaf_frames.pop_front();
         }
     }
