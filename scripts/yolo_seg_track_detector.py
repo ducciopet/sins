@@ -198,6 +198,14 @@ class YoloSegTrackDetector(Node):
         # (visualisation only, nothing in SINS reads it) is not drawn at all. Cuts the camera->leaf delay that
         # the scan leaf (preprocessing yolo_scan_leaf) has to wait for.
         self.outputs_only = bool(self.declare_parameter('outputs_only', False).value)
+        # TEST HOOK (default empty = off): "cam:seconds,cam:seconds" adds a KNOWN error to the header stamp of that
+        # camera's detections and mask (outputs_only path), to check that the scan leaf's image-time estimator
+        # (preprocessing yolo_scan_leaf_offset_auto) moves by exactly that amount. Never set in a real profile.
+        self.stamp_shift = {}
+        for item in str(self.declare_parameter('test_stamp_shift', '').value).split(','):
+            if ':' in item:
+                k, v = item.split(':', 1)
+                self.stamp_shift[k.strip()] = float(v)
         self._stage_ms = []
         # true (default, existing behavior unchanged): model.track(),
         # persistent ids via self.tracker. false: plain model.predict(), no
@@ -378,6 +386,11 @@ class YoloSegTrackDetector(Node):
             try:
                 annotated, detections, mask_label = self.infer_and_annotate(ctx, img_bgr, header)
                 t1 = time.time()
+                if ctx.name in self.stamp_shift:
+                    from builtin_interfaces.msg import Time as _T
+                    ns = header.stamp.sec * 1_000_000_000 + header.stamp.nanosec + int(round(self.stamp_shift[ctx.name] * 1e9))
+                    h2 = type(header)(); h2.frame_id = header.frame_id; h2.stamp = _T(sec=ns // 1_000_000_000, nanosec=ns % 1_000_000_000)
+                    header = h2
                 ctx.mask_pub.publish(_to_image_msg(mask_label, "32SC1", header))
                 det_array = Detection2DArray()
                 det_array.header = header

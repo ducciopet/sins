@@ -419,13 +419,14 @@ public:
         // true: each camera's image_time_offset is MEASURED online instead of trusted. A stamp can be wrong (a dataset
         // conversion, a driver stamping at readout instead of exposure, a camera restarted with another delay); no
         // stamp arithmetic can see that, the data can. For an older scan (images on both sides of it have arrived),
-        // every candidate c in -0.5..+0.5 s (0.05 steps) projects the scan with the camera pose at the image stamp + c
+        // every candidate c in -1..+1 s (0.05 steps) projects the scan with the camera pose at the image stamp + c
         // into the image whose stamp + c is nearest the scan; per YOLO mask, the LiDAR part that falls most in it is
         // taken whole and the distance between its image centroid and the mask's pixel centroid is measured, in mask
         // widths. Centroids are scale-free (a nearer or farther view, a depth-scale error, a mask fatter or thinner
         // than the body: all grow around the same centre), so only a time shift moves them apart. Candidates are
         // compared on the same scan (paired), differences decay 0.98 per scan; once every candidate has 10
-        // evaluations the best is used if it beats the current one by more than 1% of a mask width.
+        // evaluations the best is used if it beats the current one by more than 1% of a mask width and lies at least
+        // 4% of a mask width below the mean of all candidates (a clear minimum, not noise on a flat curve).
         yolo_scan_leaf_offset_auto_ = this->declare_parameter("yolo_scan_leaf_offset_auto", false);
         // Depth window of a leaf: false = the most populated depth cluster in the box (indoor: dense depth, the
         // object fills its box); true = the nearest cluster with at least yolo_leaf_min_points points (see
@@ -787,8 +788,8 @@ private:
         double image_time_offset = 0.0;
         // yolo_scan_leaf_offset_auto: recent scans to evaluate, per-candidate decayed (kept, total) and evaluation count
         std::deque<std::pair<double, std::shared_ptr<const pcl::PointCloud<pcl::PointXYZ>>>> off_scans;
-        std::array<double, 21> off_kept{}, off_total{};
-        std::array<int, 21> off_n{};
+        std::array<double, 41> off_kept{}, off_total{}, off_sq{};
+        std::array<int, 41> off_n{};
         size_t off_rr = 0, off_evals = 0;
         std::vector<double> sl_wait_ms, sl_build_ms, sl_dt_ms;      // diagnostics, logged every 100 scans
         struct LabelMotion { double t = -1.0; Eigen::Vector2d c{0.0, 0.0}, v{0.0, 0.0}, v_prev{0.0, 0.0}; int nv = 0; bool edge = true; };
@@ -1100,7 +1101,7 @@ private:
                 cam->yolo_detections_topic, rclcpp::QoS(10),
                 [this, cam](const vision_msgs::msg::Detection2DArray::ConstSharedPtr& msg) {
                     cam->yolo_ring.push_back(msg);
-                    while (cam->yolo_ring.size() > (yolo_scan_leaf_offset_auto_ ? 16u : 6u)) cam->yolo_ring.pop_front();
+                    while (cam->yolo_ring.size() > (yolo_scan_leaf_offset_auto_ ? 28u : 6u)) cam->yolo_ring.pop_front();
                     if (yolo_leaf_sync_) resolvePendingLeaves(*cam);
                     if (yolo_scan_leaf_) resolveScanLeaves(*cam);
                 });
@@ -1112,7 +1113,7 @@ private:
                 cam->yolo_mask_topic, yolo_mask_reliable_ ? rclcpp::QoS(3).reliable() : rclcpp::SensorDataQoS(),
                 [this, cam](const sensor_msgs::msg::Image::ConstSharedPtr& msg) {
                     cam->yolo_mask_ring.push_back(msg);
-                    while (cam->yolo_mask_ring.size() > (yolo_scan_leaf_offset_auto_ ? 16u : 6u)) cam->yolo_mask_ring.pop_front();
+                    while (cam->yolo_mask_ring.size() > (yolo_scan_leaf_offset_auto_ ? 28u : 6u)) cam->yolo_mask_ring.pop_front();
                     if (yolo_leaf_sync_) resolvePendingLeaves(*cam);
                     if (yolo_scan_leaf_) resolveScanLeaves(*cam);
                 });
@@ -2157,7 +2158,7 @@ private:
             if (usable) cam.sl_dt_ms.push_back(1000.0 * (stampSec(det->header.stamp) + io - tt));
             if (yolo_scan_leaf_offset_auto_) {
                 cam.off_scans.emplace_back(f.t, f.cloud);
-                while (cam.off_scans.size() > 10) cam.off_scans.pop_front();
+                while (cam.off_scans.size() > 16) cam.off_scans.pop_front();
             }
             cam.pending_scans.pop_front();
             if (yolo_scan_leaf_offset_auto_) evalImageOffset(cam);
@@ -2179,14 +2180,14 @@ private:
 
     // yolo_scan_leaf_offset_auto: score one candidate image-time offset on one older scan (see the parameter)
     void evalImageOffset(CameraStream& cam) {
-        static constexpr int NC = 21;
-        static constexpr double kCand[NC] = {-0.5, -0.45, -0.4, -0.35, -0.3, -0.25, -0.2, -0.15, -0.1, -0.05, 0.0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5};
+        static constexpr int NC = 41;
+        static constexpr double kCand[NC] = {-1.00, -0.95, -0.90, -0.85, -0.80, -0.75, -0.70, -0.65, -0.60, -0.55, -0.50, -0.45, -0.40, -0.35, -0.30, -0.25, -0.20, -0.15, -0.10, -0.05, 0.00, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95, 1.00};
         if (cam.off_scans.empty() || cam.yolo_mask_ring.empty() || !cam.leaf_frame_known || !cam.has_aligned_depth_camera_info) return;
         if (cam.off_rr++ % 2) return;   // every other scan: all candidates on the SAME scan (paired comparison)
         const double newest = stampSec(cam.yolo_mask_ring.back()->header.stamp);
         // the newest scan whose images up to 0.2 s after it have arrived (and whose older ones are still kept)
         const std::pair<double, std::shared_ptr<const pcl::PointCloud<pcl::PointXYZ>>>* sc = nullptr;
-        for (const auto& e : cam.off_scans) if (e.first <= newest - 0.55) sc = &e;
+        for (const auto& e : cam.off_scans) if (e.first <= newest - 1.05) sc = &e;
         if (!sc) return;
         const double per = minPeriod(cam.yolo_mask_ring);
         const auto& pts = sc->second->points;
@@ -2269,20 +2270,29 @@ private:
         mean /= nok;
         for (size_t k = 0; k < NC; ++k) {
             if (!ok[k]) continue;
-            cam.off_kept[k] = 0.98 * cam.off_kept[k] + (kept[k] / total[k] - mean);   // decayed sum of paired differences
+            cam.off_kept[k] = 0.98 * cam.off_kept[k] + (kept[k] / total[k] - mean);
+            cam.off_sq[k] = 0.98 * cam.off_sq[k] + (kept[k] / total[k] - mean) * (kept[k] / total[k] - mean);   // decayed sum of paired differences
             cam.off_total[k] = 0.98 * cam.off_total[k] + 1.0;
             ++cam.off_n[k];
         }
         ++cam.off_evals;
-        if (*std::min_element(cam.off_n.begin(), cam.off_n.end()) < 10) return;
-        size_t best = 0, cur = 10;
+        if (*std::min_element(cam.off_n.begin(), cam.off_n.end()) < 20) return;
+        size_t best = 0, cur = 20;
         double cur_d = 1e9;
         for (size_t k = 0; k < NC; ++k) {
             if (cam.off_kept[k] / cam.off_total[k] < cam.off_kept[best] / cam.off_total[best]) best = k;
             if (std::abs(kCand[k] - cam.image_time_offset) < cur_d) { cur_d = std::abs(kCand[k] - cam.image_time_offset); cur = k; }
         }
         const double sb = cam.off_kept[best] / cam.off_total[best], scur = cam.off_kept[cur] / cam.off_total[cur];
-        if (best != cur && scur - sb > 0.01) {
+        // a clear minimum only: the best must lie at least 4% of a mask width below the curve's mean (KITTI, synchronised:
+        // 16; CODa stereo: 6.5; a curve with no information, e.g. a slow unsynchronised camera with few masks: ~3)
+        double cmean = 0.0;
+        for (size_t k = 0; k < NC; ++k) cmean += cam.off_kept[k] / cam.off_total[k];
+        cmean /= NC;
+        auto se2 = [&](size_t k) { const double m = cam.off_kept[k] / cam.off_total[k];
+                                  return std::max(0.0, cam.off_sq[k] / cam.off_total[k] - m * m) / std::max(1.0, cam.off_total[k]); };
+        // and the gain over the current offset beyond twice its standard error (paired scores, decayed weights)
+        if (best != cur && scur - sb > std::max(0.01, 2.0 * std::sqrt(se2(best) + se2(cur))) && cmean - sb > 0.04) {
             RCLCPP_INFO(this->get_logger(), "[%s] image_time_offset %.2f -> %.2f s (mask-to-LiDAR centroid error vs scan mean %+.1f vs %+.1f %% of the mask width)", cam.name.c_str(),
                         cam.image_time_offset, kCand[best], 100.0 * sb, 100.0 * scur);
             cam.image_time_offset = kCand[best];
