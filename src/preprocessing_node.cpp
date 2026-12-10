@@ -425,7 +425,7 @@ public:
         // widths. Centroids are scale-free (a nearer or farther view, a depth-scale error, a mask fatter or thinner
         // than the body: all grow around the same centre), so only a time shift moves them apart. Candidates are
         // compared on the same scan (paired), differences decay 0.98 per scan; once every candidate has 10
-        // evaluations the best is used if it beats the current one by more than 1% of a mask width and lies at least
+        // evaluations the best is used if it beats the current one by more than 1% of a mask width and 3 standard errors (after 50 evaluations per candidate), and lies at least
         // 4% of a mask width below the mean of all candidates (a clear minimum, not noise on a flat curve).
         yolo_scan_leaf_offset_auto_ = this->declare_parameter("yolo_scan_leaf_offset_auto", false);
         // Depth window of a leaf: false = the most populated depth cluster in the box (indoor: dense depth, the
@@ -2276,31 +2276,33 @@ private:
             ++cam.off_n[k];
         }
         ++cam.off_evals;
-        if (*std::min_element(cam.off_n.begin(), cam.off_n.end()) < 20) return;
-        size_t best = 0, cur = 20;
-        double cur_d = 1e9;
-        for (size_t k = 0; k < NC; ++k) {
-            if (cam.off_kept[k] / cam.off_total[k] < cam.off_kept[best] / cam.off_total[best]) best = k;
-            if (std::abs(kCand[k] - cam.image_time_offset) < cur_d) { cur_d = std::abs(kCand[k] - cam.image_time_offset); cur = k; }
-        }
-        const double sb = cam.off_kept[best] / cam.off_total[best], scur = cam.off_kept[cur] / cam.off_total[cur];
-        // a clear minimum only: the best must lie at least 4% of a mask width below the curve's mean (KITTI, synchronised:
-        // 16; CODa stereo: 6.5; a curve with no information, e.g. a slow unsynchronised camera with few masks: ~3)
-        double cmean = 0.0;
-        for (size_t k = 0; k < NC; ++k) cmean += cam.off_kept[k] / cam.off_total[k];
-        cmean /= NC;
-        auto se2 = [&](size_t k) { const double m = cam.off_kept[k] / cam.off_total[k];
-                                  return std::max(0.0, cam.off_sq[k] / cam.off_total[k] - m * m) / std::max(1.0, cam.off_total[k]); };
-        // and the gain over the current offset beyond twice its standard error (paired scores, decayed weights)
-        if (best != cur && scur - sb > std::max(0.01, 2.0 * std::sqrt(se2(best) + se2(cur))) && cmean - sb > 0.04) {
-            RCLCPP_INFO(this->get_logger(), "[%s] image_time_offset %.2f -> %.2f s (mask-to-LiDAR centroid error vs scan mean %+.1f vs %+.1f %% of the mask width)", cam.name.c_str(),
-                        cam.image_time_offset, kCand[best], 100.0 * sb, 100.0 * scur);
-            cam.image_time_offset = kCand[best];
-        }
         if (cam.off_evals % 25 == 0) {
             std::string line;
             for (size_t k = 0; k < NC; ++k) { char b[40]; std::snprintf(b, sizeof(b), " %+.2f:%+.1f(%d)", kCand[k], 100.0 * cam.off_kept[k] / std::max(1e-9, cam.off_total[k]), cam.off_n[k]); line += b; }
             RCLCPP_INFO(this->get_logger(), "[%s] image_time_offset in use %.2f s; centroid error vs scan mean, %% of mask width (n) per offset:%s", cam.name.c_str(), cam.image_time_offset, line.c_str());
+        }
+        // decide among the candidates with >= 50 evaluations (a candidate between two frames of a camera synchronised
+        // with the LiDAR is rarely evaluable and must not block the others); at least 10 of them
+        std::vector<size_t> ev;
+        for (size_t k = 0; k < NC; ++k) if (cam.off_n[k] >= 50) ev.push_back(k);
+        if (ev.size() < 10) return;
+        size_t best = ev[0], cur = ev[0];
+        double cur_d = 1e9, cmean = 0.0;
+        for (const size_t k : ev) {
+            if (cam.off_kept[k] / cam.off_total[k] < cam.off_kept[best] / cam.off_total[best]) best = k;
+            if (std::abs(kCand[k] - cam.image_time_offset) < cur_d) { cur_d = std::abs(kCand[k] - cam.image_time_offset); cur = k; }
+            cmean += cam.off_kept[k] / cam.off_total[k];
+        }
+        cmean /= static_cast<double>(ev.size());
+        const double sb = cam.off_kept[best] / cam.off_total[best], scur = cam.off_kept[cur] / cam.off_total[cur];
+        auto se2 = [&](size_t k) { const double m = cam.off_kept[k] / cam.off_total[k];
+                                  return std::max(0.0, cam.off_sq[k] / cam.off_total[k] - m * m) / std::max(1.0, cam.off_total[k]); };
+        // a clear minimum (>= 4% of a mask width below the mean of the evaluated candidates) that beats the current
+        // offset by more than 1% and 3 standard errors
+        if (best != cur && scur - sb > std::max(0.01, 3.0 * std::sqrt(se2(best) + se2(cur))) && cmean - sb > 0.04) {
+            RCLCPP_INFO(this->get_logger(), "[%s] image_time_offset %.2f -> %.2f s (mask-to-LiDAR centroid error vs scan mean %+.1f vs %+.1f %% of the mask width)",
+                        cam.name.c_str(), cam.image_time_offset, kCand[best], 100.0 * sb, 100.0 * scur);
+            cam.image_time_offset = kCand[best];
         }
     }
 
