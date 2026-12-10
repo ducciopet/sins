@@ -415,6 +415,15 @@ public:
         // own motion is already out). Used only when two consecutive estimates agree within 1 m/s, neither leaf was
         // at the image border (a view cut by the border slides its centroid), and the speed is in [0.3, 25] m/s.
         yolo_scan_leaf_motion_comp_ = this->declare_parameter("yolo_scan_leaf_motion_comp", true);
+        // true: each camera's image_time_offset is MEASURED online instead of trusted. A stamp can be wrong (a dataset
+        // conversion, a driver stamping at readout instead of exposure); no stamp arithmetic can see that, the data
+        // can: for an older scan (its images on both sides have arrived) one candidate offset per scan, in turn, from
+        // -0.2 to +0.2 s in 0.05 s steps, projects the scan into the mask of the image whose stamp + offset is nearest
+        // the scan, and scores the share of mask points that lie on the object's own connected part (a misaligned
+        // mask takes in background at other depths). Scores decay (0.98 per evaluation); once every candidate has 10
+        // evaluations the best one is used if it beats the current by more than 1 point. Starts from the configured
+        // image_time_offset. Off the scan's critical path: one projection of a subsampled scan per scan.
+        yolo_scan_leaf_offset_auto_ = this->declare_parameter("yolo_scan_leaf_offset_auto", false);
         // Depth window of a leaf: false = the most populated depth cluster in the box (indoor: dense depth, the
         // object fills its box); true = the nearest cluster with at least yolo_leaf_min_points points (see
         // depthModeValleyWindow), for sparse LiDAR leaves of thin far objects whose box shows mostly background.
@@ -773,6 +782,11 @@ private:
         std::deque<PendingScan> pending_scans;
         std::string leaf_frame_id; bool leaf_is_native = true, leaf_frame_known = false;
         double image_time_offset = 0.0;
+        // yolo_scan_leaf_offset_auto: recent scans to evaluate, per-candidate decayed (kept, total) and evaluation count
+        std::deque<std::pair<double, std::shared_ptr<const pcl::PointCloud<pcl::PointXYZ>>>> off_scans;
+        std::array<double, 9> off_kept{}, off_total{};
+        std::array<int, 9> off_n{};
+        size_t off_rr = 0, off_evals = 0;
         std::vector<double> sl_wait_ms, sl_build_ms, sl_dt_ms;      // diagnostics, logged every 100 scans
         struct LabelMotion { double t = -1.0; Eigen::Vector2d c{0.0, 0.0}, v{0.0, 0.0}, v_prev{0.0, 0.0}; int nv = 0; bool edge = true; };
         std::map<int32_t, LabelMotion> label_motion;   // per YOLO track id: last leaf centroid and velocity (scan leaf)
@@ -833,6 +847,7 @@ private:
     int yolo_scan_leaf_edge_px_{4};
     double yolo_scan_leaf_time_offset_{0.0};
     bool yolo_scan_leaf_motion_comp_{true};
+    bool yolo_scan_leaf_offset_auto_{false};
     rclcpp::TimerBase::SharedPtr scan_leaf_timer_;
     // latest LiDAR scan after the floor/roof crop (global frame), kept for yolo_leaf_lidar_beyond_depth_
     pcl::PointCloud<pcl::PointXYZ> lidar_leaf_cloud_;
@@ -1082,7 +1097,7 @@ private:
                 cam->yolo_detections_topic, rclcpp::QoS(10),
                 [this, cam](const vision_msgs::msg::Detection2DArray::ConstSharedPtr& msg) {
                     cam->yolo_ring.push_back(msg);
-                    while (cam->yolo_ring.size() > 6) cam->yolo_ring.pop_front();
+                    while (cam->yolo_ring.size() > (yolo_scan_leaf_offset_auto_ ? 10u : 6u)) cam->yolo_ring.pop_front();
                     if (yolo_leaf_sync_) resolvePendingLeaves(*cam);
                     if (yolo_scan_leaf_) resolveScanLeaves(*cam);
                 });
@@ -1094,7 +1109,7 @@ private:
                 cam->yolo_mask_topic, yolo_mask_reliable_ ? rclcpp::QoS(3).reliable() : rclcpp::SensorDataQoS(),
                 [this, cam](const sensor_msgs::msg::Image::ConstSharedPtr& msg) {
                     cam->yolo_mask_ring.push_back(msg);
-                    while (cam->yolo_mask_ring.size() > 6) cam->yolo_mask_ring.pop_front();
+                    while (cam->yolo_mask_ring.size() > (yolo_scan_leaf_offset_auto_ ? 10u : 6u)) cam->yolo_mask_ring.pop_front();
                     if (yolo_leaf_sync_) resolvePendingLeaves(*cam);
                     if (yolo_scan_leaf_) resolveScanLeaves(*cam);
                 });
@@ -2137,7 +2152,12 @@ private:
             publishScanLeaf(cam, f, usable ? det : nullptr, usable ? mask : nullptr);
             cam.sl_build_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
             if (usable) cam.sl_dt_ms.push_back(1000.0 * (stampSec(det->header.stamp) + io - tt));
+            if (yolo_scan_leaf_offset_auto_) {
+                cam.off_scans.emplace_back(f.t, f.cloud);
+                while (cam.off_scans.size() > 8) cam.off_scans.pop_front();
+            }
             cam.pending_scans.pop_front();
+            if (yolo_scan_leaf_offset_auto_) evalImageOffset(cam);
             if (++cam.sl_n % 100 == 0) {
                 auto med = [](std::vector<double> v, double q) { if (v.empty()) return 0.0; const size_t k = static_cast<size_t>(q * (v.size() - 1));
                                                                  std::nth_element(v.begin(), v.begin() + static_cast<long>(k), v.end()); return v[k]; };
@@ -2151,6 +2171,113 @@ private:
                 cam.sl_empty_far = cam.sl_empty_nomask = cam.sl_timeout = cam.sl_leaves = cam.sl_edge = cam.sl_pts = 0;
                 cam.sl_comp_labels = cam.sl_comp_pts = 0;
             }
+        }
+    }
+
+    // yolo_scan_leaf_offset_auto: score one candidate image-time offset on one older scan (see the parameter)
+    void evalImageOffset(CameraStream& cam) {
+        static constexpr double kCand[9] = {-0.2, -0.15, -0.1, -0.05, 0.0, 0.05, 0.1, 0.15, 0.2};
+        if (cam.off_scans.empty() || cam.yolo_mask_ring.empty() || !cam.leaf_frame_known || !cam.has_aligned_depth_camera_info) return;
+        if (cam.off_rr++ % 2) return;   // every other scan: all candidates on the SAME scan (paired comparison)
+        const double newest = stampSec(cam.yolo_mask_ring.back()->header.stamp);
+        // the newest scan whose images up to 0.2 s after it have arrived (and whose older ones are still kept)
+        const std::pair<double, std::shared_ptr<const pcl::PointCloud<pcl::PointXYZ>>>* sc = nullptr;
+        for (const auto& e : cam.off_scans) if (e.first <= newest - 0.25) sc = &e;
+        if (!sc) return;
+        const double per = minPeriod(cam.yolo_mask_ring);
+        const auto& pts = sc->second->points;
+        std::array<double, 9> kept{}, total{};
+        std::array<char, 9> ok{};
+        for (size_t ci = 0; ci < 9; ++ci) {
+            const double c = kCand[ci];
+            sensor_msgs::msg::Image::ConstSharedPtr mask;   // the image whose (stamp + c) is nearest the scan
+            for (const auto& m : cam.yolo_mask_ring)
+                if (!mask || std::abs(stampSec(m->header.stamp) + c - sc->first) < std::abs(stampSec(mask->header.stamp) + c - sc->first)) mask = m;
+            if (!mask || mask->encoding != "32SC1" || std::abs(stampSec(mask->header.stamp) + c - sc->first) > std::max(0.02, 0.5 * per)) continue;
+            Eigen::Matrix4d T_global_depth;
+            if (!computeGlobalDepthTransform(cam, cam.leaf_frame_id, cam.leaf_is_native, T_global_depth, stampSec(mask->header.stamp) + c)) continue;
+            const Eigen::Matrix4d T_cam_global = (cam.leaf_is_native ? cam.T_color_depth : Eigen::Matrix4d(Eigen::Matrix4d::Identity())) * T_global_depth.inverse();
+            const int w = static_cast<int>(mask->width), h = static_cast<int>(mask->height);
+            const auto* data = reinterpret_cast<const int32_t*>(mask->data.data());
+            const size_t stepElems = mask->step / sizeof(int32_t);
+            // per mask: the points projecting into its box (grown 30%), their connected parts, and the part that best
+            // matches the mask: F1 of (part points in the mask) vs (part points) and (mask points). An aligned mask
+            // covers one whole body and nothing else; a shifted one covers part of it plus background.
+            struct Bx { double u0, u1, v0, v1; };
+            std::map<int32_t, Bx> boxes;
+            for (int v = 0; v < h; v += 4)
+                for (int u = 0; u < w; u += 4) {
+                    const int32_t l = data[static_cast<size_t>(v) * stepElems + static_cast<size_t>(u)];
+                    if (!l) continue;
+                    auto it = boxes.find(l);
+                    if (it == boxes.end()) boxes[l] = {double(u), double(u), double(v), double(v)};
+                    else { auto& b = it->second; b.u0 = std::min(b.u0, double(u)); b.u1 = std::max(b.u1, double(u)); b.v0 = std::min(b.v0, double(v)); b.v1 = std::max(b.v1, double(v)); }
+                }
+            for (auto& [l, b] : boxes) { const double gu = 0.3 * (b.u1 - b.u0) + 4, gv = 0.3 * (b.v1 - b.v0) + 4; b.u0 -= gu; b.u1 += gu; b.v0 -= gv; b.v1 += gv; }
+            std::map<int32_t, std::vector<Eigen::Vector3f>> roi;   // points in each grown box
+            std::map<int32_t, std::vector<char>> inm;              // ... and whether they fall in that mask
+            std::map<int32_t, std::vector<float>> dep;
+            for (size_t i = 0; i < pts.size(); i += 2) {
+                const Eigen::Vector4d pc = T_cam_global * Eigen::Vector4d(pts[i].x, pts[i].y, pts[i].z, 1.0);
+                if (pc.z() <= 0.05) continue;
+                const double x = pc.x() / pc.z(), y = pc.y() / pc.z();
+                const double uf = cam.fx_aligned * x + cam.skew_aligned * y + cam.cx_aligned, vf = cam.fy_aligned * y + cam.cy_aligned;
+                if (uf < 0.0 || vf < 0.0 || uf >= w || vf >= h) continue;
+                const int32_t label = data[static_cast<size_t>(vf) * stepElems + static_cast<size_t>(uf)];
+                for (const auto& [l, b] : boxes)
+                    if (uf >= b.u0 && uf <= b.u1 && vf >= b.v0 && vf <= b.v1) {
+                        roi[l].emplace_back(pts[i].x, pts[i].y, pts[i].z); inm[l].push_back(label == l); dep[l].push_back(static_cast<float>(pc.z()));
+                    }
+            }
+            for (auto& [l, q] : roi) {
+                size_t nm = 0;
+                for (const char m : inm[l]) nm += m ? 1 : 0;
+                if (static_cast<int>(nm) < yolo_leaf_min_points_) continue;
+                auto ds = dep[l];
+                std::nth_element(ds.begin(), ds.begin() + static_cast<long>(ds.size() / 2), ds.end());
+                const double r = std::max(yolo_leaf_connect_radius_, yolo_leaf_connect_radius_per_m_ * ds[ds.size() / 2]);
+                const auto g = connectedGroups(q, r);
+                std::unordered_map<int, std::pair<size_t, size_t>> cnt;   // group -> (in mask, all)
+                for (size_t i = 0; i < g.size(); ++i) { auto& c2 = cnt[g[i]]; c2.second++; if (inm[l][i]) c2.first++; }
+                double bestf = 0.0;
+                for (const auto& [gid, c2] : cnt) {
+                    if (c2.first == 0) continue;
+                    const double prec = double(c2.first) / double(nm), rec = double(c2.first) / double(c2.second);
+                    bestf = std::max(bestf, 2.0 * prec * rec / (prec + rec));
+                }
+                kept[ci] += bestf * double(nm); total[ci] += double(nm);   // F1 weighted by the mask's points
+            }
+            ok[ci] = total[ci] >= 20.0;
+        }
+        // paired: only candidates scored on this scan, each as its share minus the scan's mean share
+        double mean = 0.0; int nok = 0;
+        for (size_t k = 0; k < 9; ++k) if (ok[k]) { mean += kept[k] / total[k]; ++nok; }
+        if (nok < 3) return;
+        mean /= nok;
+        for (size_t k = 0; k < 9; ++k) {
+            if (!ok[k]) continue;
+            cam.off_kept[k] = 0.98 * cam.off_kept[k] + (kept[k] / total[k] - mean);   // decayed sum of paired differences
+            cam.off_total[k] = 0.98 * cam.off_total[k] + 1.0;
+            ++cam.off_n[k];
+        }
+        ++cam.off_evals;
+        if (*std::min_element(cam.off_n.begin(), cam.off_n.end()) < 10) return;
+        size_t best = 0, cur = 4;
+        double cur_d = 1e9;
+        for (size_t k = 0; k < 9; ++k) {
+            if (cam.off_kept[k] / cam.off_total[k] > cam.off_kept[best] / cam.off_total[best]) best = k;
+            if (std::abs(kCand[k] - cam.image_time_offset) < cur_d) { cur_d = std::abs(kCand[k] - cam.image_time_offset); cur = k; }
+        }
+        const double sb = cam.off_kept[best] / cam.off_total[best], scur = cam.off_kept[cur] / cam.off_total[cur];
+        if (best != cur && sb - scur > 0.01) {
+            RCLCPP_INFO(this->get_logger(), "[%s] image_time_offset %.2f -> %.2f s (object-consistency vs scan mean %+.1f vs %+.1f points)", cam.name.c_str(),
+                        cam.image_time_offset, kCand[best], 100.0 * sb, 100.0 * scur);
+            cam.image_time_offset = kCand[best];
+        }
+        if (cam.off_evals % 50 == 0) {
+            std::string line;
+            for (size_t k = 0; k < 9; ++k) { char b[40]; std::snprintf(b, sizeof(b), " %+.2f:%+.1f(%d)", kCand[k], 100.0 * cam.off_kept[k] / std::max(1e-9, cam.off_total[k]), cam.off_n[k]); line += b; }
+            RCLCPP_INFO(this->get_logger(), "[%s] image_time_offset in use %.2f s; object-consistency vs scan mean, points (n) per offset:%s", cam.name.c_str(), cam.image_time_offset, line.c_str());
         }
     }
 
