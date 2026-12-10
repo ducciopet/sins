@@ -390,6 +390,31 @@ public:
         // long-range LiDAR does not) still yields a leaf, so the object it labels is classified; within the depth
         // range nothing changes. false = depth-only leaves (indoor profile: RealSense range covers the room).
         yolo_leaf_lidar_beyond_depth_ = this->declare_parameter("yolo_leaf_lidar_beyond_depth", false);
+        // SCAN LEAF (yolo_scan_leaf, default false = paper-v2): the leaves are built at SCAN time from the scan's own
+        // LiDAR points (all ranges, floor/roof/wall cropped, global frame) projected into the instance mask of the
+        // image NEAREST the scan (camera pose at the image stamp, so the robot's own motion between the two is
+        // removed), and published with the SCAN stamp. The detector can then fuse the leaf with its own scan instead
+        // of one ~100 ms older (the depth-triggered leaf). Depth-frame leaves are no longer published. A scan waits at
+        // most yolo_scan_leaf_wait [s] (wall clock) for that image's detections+mask; an image farther than
+        // yolo_scan_leaf_tol [s] from the scan is not used (empty leaves, the consumers still see the camera alive).
+        yolo_scan_leaf_ = this->declare_parameter("yolo_scan_leaf", false);
+        yolo_scan_leaf_wait_ = this->declare_parameter("yolo_scan_leaf_wait", 0.05);
+        yolo_scan_leaf_tol_ = this->declare_parameter("yolo_scan_leaf_tol", 0.06);
+        // a detection whose 2D box comes within this many pixels of the image border is cut by the field of view:
+        // counted (diagnostic) and its leaf flagged in the "edge" field (1 = truncated), so a consumer can take its
+        // class without trusting its extent
+        yolo_scan_leaf_edge_px_ = this->declare_parameter("yolo_scan_leaf_edge_px", 4);
+        // [s] when the LiDAR sweeps the cameras' view relative to its scan stamp (a spinning LiDAR stamps the whole
+        // sweep with one instant; the points in front of the camera are taken up to one period off it). The image is
+        // chosen nearest scan stamp + this offset, and the object motion below is compensated over the remaining gap.
+        // A physical sensor-timing constant: measure it (eval/scripts/analysis/scan_leaf_offset.py), do not tune it.
+        yolo_scan_leaf_time_offset_ = this->declare_parameter("yolo_scan_leaf_time_offset", 0.0);
+        // true: an object that moves between the image and the LiDAR instant is matched where it WAS at the image
+        // instant: its points p are looked up at p + v (t_image - t_lidar), v = horizontal velocity of the same YOLO
+        // track id (ByteTrack) from its scan leaves' centroids in the two previous scans (global frame, so the robot's
+        // own motion is already out). Used only when two consecutive estimates agree within 1 m/s, neither leaf was
+        // at the image border (a view cut by the border slides its centroid), and the speed is in [0.3, 25] m/s.
+        yolo_scan_leaf_motion_comp_ = this->declare_parameter("yolo_scan_leaf_motion_comp", true);
         // Depth window of a leaf: false = the most populated depth cluster in the box (indoor: dense depth, the
         // object fills its box); true = the nearest cluster with at least yolo_leaf_min_points points (see
         // depthModeValleyWindow), for sparse LiDAR leaves of thin far objects whose box shows mostly background.
@@ -516,6 +541,10 @@ public:
             RCLCPP_INFO(this->get_logger(), "ground_model: grid (cell %.2f m, tol %.2f m, max slope %.0f deg, radius %.1f m)",
                         gp.cell, gp.tol, gp.max_grad_deg, gp.radius);
         }
+        if (yolo_scan_leaf_)   // a scan whose image never comes is released by its wait deadline, not by the next message
+            scan_leaf_timer_ = this->create_wall_timer(std::chrono::milliseconds(5), [this]() {
+                for (auto& cam : cameras_) if (!cam->pending_scans.empty()) resolveScanLeaves(*cam);
+            });
         // Tiny per-scan trigger (header only, stamp = the scan's own stamp),
         // published the moment a scan is accepted in onLidarOdom, before any
         // heavy processing — lets other nodes (YOLO detection) run ONE
@@ -629,6 +658,11 @@ private:
         // across streams or cameras. ----
         double fx_depth{0.0}, fy_depth{0.0}, cx_depth{0.0}, cy_depth{0.0};
         double fx_aligned{0.0}, fy_aligned{0.0}, cx_aligned{0.0}, cy_aligned{0.0};
+        // full colour-camera model for the scan leaf (yolo_scan_leaf): skew K[0][1] and plumb_bob distortion
+        // k1 k2 p1 p2 k3 (zeros for a rectified image); the older leaf paths keep the plain pinhole above
+        double skew_aligned{0.0};
+        std::array<double, 5> dist_aligned{0.0, 0.0, 0.0, 0.0, 0.0};
+        bool dist_nonzero{false};
         int aligned_width{0}, aligned_height{0};   // color camera_info resolution K refers to
         bool has_depth_camera_info{false};
         bool has_aligned_depth_camera_info{false};
@@ -733,6 +767,16 @@ private:
         std::vector<double> leaf_wait_ms, leaf_build_ms;   // timing diagnostic of the leaf sync (wait for YOLO, build+publish)
         std::deque<PendingLeafFrame> pending_leaf_frames;
         std::vector<double> leaf_dt_ms;   // |depth - detection| stamp gap of the leaves built (diagnostic)
+        // yolo_scan_leaf: scans waiting for the image nearest them, and the depth frame the projection uses
+        struct PendingScan { double t; builtin_interfaces::msg::Time stamp; std::shared_ptr<const pcl::PointCloud<pcl::PointXYZ>> cloud;
+                             std::chrono::steady_clock::time_point queued = std::chrono::steady_clock::now(); };
+        std::deque<PendingScan> pending_scans;
+        std::string leaf_frame_id; bool leaf_is_native = true, leaf_frame_known = false;
+        std::vector<double> sl_wait_ms, sl_build_ms, sl_dt_ms;      // diagnostics, logged every 100 scans
+        struct LabelMotion { double t = -1.0; Eigen::Vector2d c{0.0, 0.0}, v{0.0, 0.0}, v_prev{0.0, 0.0}; int nv = 0; bool edge = true; };
+        std::map<int32_t, LabelMotion> label_motion;   // per YOLO track id: last leaf centroid and velocity (scan leaf)
+        size_t sl_comp_labels = 0, sl_comp_pts = 0;
+        size_t sl_n = 0, sl_empty_far = 0, sl_empty_nomask = 0, sl_timeout = 0, sl_leaves = 0, sl_edge = 0, sl_pts = 0;
     };
 
     std::vector<std::string> camera_names_;
@@ -783,6 +827,12 @@ private:
     std::string yolo_leaf_method_{"box"};
     double yolo_leaf_box_inflate_{0.10}, yolo_leaf_depth_tolerance_{0.7}, yolo_leaf_max_age_{0.3}, yolo_leaf_depth_bin_{0.3};
     bool yolo_leaf_lidar_beyond_depth_{false};
+    bool yolo_scan_leaf_{false};
+    double yolo_scan_leaf_wait_{0.05}, yolo_scan_leaf_tol_{0.06};
+    int yolo_scan_leaf_edge_px_{4};
+    double yolo_scan_leaf_time_offset_{0.0};
+    bool yolo_scan_leaf_motion_comp_{true};
+    rclcpp::TimerBase::SharedPtr scan_leaf_timer_;
     // latest LiDAR scan after the floor/roof crop (global frame), kept for yolo_leaf_lidar_beyond_depth_
     pcl::PointCloud<pcl::PointXYZ> lidar_leaf_cloud_;
     bool yolo_leaf_nearest_cluster_ = false;
@@ -1029,6 +1079,7 @@ private:
                     cam->yolo_ring.push_back(msg);
                     while (cam->yolo_ring.size() > 6) cam->yolo_ring.pop_front();
                     if (yolo_leaf_sync_) resolvePendingLeaves(*cam);
+                    if (yolo_scan_leaf_) resolveScanLeaves(*cam);
                 });
             cam->pub_semantic_leaves = this->create_publisher<sensor_msgs::msg::PointCloud2>(
                 "/sins/" + name + "/semantic_leaves", qos);
@@ -1040,6 +1091,7 @@ private:
                     cam->yolo_mask_ring.push_back(msg);
                     while (cam->yolo_mask_ring.size() > 6) cam->yolo_mask_ring.pop_front();
                     if (yolo_leaf_sync_) resolvePendingLeaves(*cam);
+                    if (yolo_scan_leaf_) resolveScanLeaves(*cam);
                 });
         }
         // Semantic ground works on BOTH depth paths (per-pixel masking of the
@@ -1280,6 +1332,16 @@ private:
 
     void onAlignedDepthCameraInfo(CameraStream& cam, const sensor_msgs::msg::CameraInfo::ConstSharedPtr& msg) {
         cam.fx_aligned = msg->k[0]; cam.fy_aligned = msg->k[4]; cam.cx_aligned = msg->k[2]; cam.cy_aligned = msg->k[5];
+        cam.skew_aligned = msg->k[1];
+        cam.dist_nonzero = false;
+        if ((msg->distortion_model == "plumb_bob" || msg->distortion_model == "rational_polynomial") && msg->d.size() >= 5) {
+            for (size_t i = 0; i < 5; ++i) { cam.dist_aligned[i] = msg->d[i]; cam.dist_nonzero |= msg->d[i] != 0.0; }
+            if (msg->distortion_model == "rational_polynomial" && msg->d.size() >= 8 && (msg->d[5] != 0.0 || msg->d[6] != 0.0 || msg->d[7] != 0.0))
+                RCLCPP_WARN_ONCE(this->get_logger(), "[%s] rational_polynomial k4-k6 ignored by the scan leaf projection", cam.name.c_str());
+        } else if (!msg->d.empty() && std::any_of(msg->d.begin(), msg->d.end(), [](double x) { return x != 0.0; })) {
+            RCLCPP_WARN_ONCE(this->get_logger(), "[%s] distortion model '%s' not handled by the scan leaf projection (pinhole used)",
+                             cam.name.c_str(), msg->distortion_model.c_str());
+        }
         cam.aligned_width = static_cast<int>(msg->width); cam.aligned_height = static_cast<int>(msg->height);
         if (!cam.has_aligned_depth_camera_info) {
             cam.has_aligned_depth_camera_info = true;
@@ -1728,6 +1790,8 @@ private:
     void publishSemanticLeaves(CameraStream& cam, const pcl::PointCloud<pcl::PointXYZ>& depth_cloud,
                                const builtin_interfaces::msg::Time& stamp, const std::string& frame_id, bool is_native = true) {
         if (!cam.pub_semantic_leaves) return;
+        cam.leaf_frame_id = frame_id; cam.leaf_is_native = is_native; cam.leaf_frame_known = true;
+        if (yolo_scan_leaf_) return;   // the leaves come from the scans (publishScanLeaf)
         Eigen::Matrix4d T_global_depth;
         if (!computeGlobalDepthTransform(cam, frame_id, is_native, T_global_depth, stampSec(stamp))) return;
 
@@ -2034,6 +2098,184 @@ private:
         return *std::min_element(d.begin(), d.end());   // the SHORTEST recent gap: a throttled stream is irregular
                                                          // (street: 100 ms on average, 33-133 ms gaps), and the next
                                                          // frame may come after the shortest gap, not the typical one
+    }
+
+    // yolo_scan_leaf: publish the leaves of the oldest waiting scans whose nearest image is known (a detection at or
+    // after the scan has arrived, or one within half a frame period of it) together with that image's own mask; a
+    // scan that waited yolo_scan_leaf_wait uses the best image there is, or gets empty leaves.
+    void resolveScanLeaves(CameraStream& cam) {
+        while (!cam.pending_scans.empty()) {
+            const auto& f = cam.pending_scans.front();
+            const double tt = f.t + yolo_scan_leaf_time_offset_;   // when the LiDAR looks where the camera looks
+            vision_msgs::msg::Detection2DArray::ConstSharedPtr det;
+            double newest = -1e18;
+            for (const auto& d : cam.yolo_ring) {
+                const double td = stampSec(d->header.stamp);
+                newest = std::max(newest, td);
+                if (!det || std::abs(td - tt) < std::abs(stampSec(det->header.stamp) - tt)) det = d;
+            }
+            sensor_msgs::msg::Image::ConstSharedPtr mask;
+            if (det)
+                for (const auto& m : cam.yolo_mask_ring)
+                    if (std::abs(stampSec(m->header.stamp) - stampSec(det->header.stamp)) < 1e-3) mask = m;
+            const double gap = det ? std::abs(stampSec(det->header.stamp) - tt) : 1e9;
+            const bool near = gap <= yolo_scan_leaf_tol_;
+            const bool certain = det && (newest >= tt || gap <= 0.5 * minPeriod(cam.yolo_ring));
+            const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - f.queued).count();
+            const bool usable = near && mask && mask->encoding == "32SC1";
+            if (!(usable && certain) && waited <= yolo_scan_leaf_wait_ && cam.pending_scans.size() <= 3) break;
+            if (!(usable && certain)) ++cam.sl_timeout;
+            if (!near) ++cam.sl_empty_far; else if (!usable) ++cam.sl_empty_nomask;
+            cam.sl_wait_ms.push_back(1000.0 * waited);
+            const auto t0 = std::chrono::steady_clock::now();
+            publishScanLeaf(cam, f, usable ? det : nullptr, usable ? mask : nullptr);
+            cam.sl_build_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            if (usable) cam.sl_dt_ms.push_back(1000.0 * (stampSec(det->header.stamp) - tt));
+            cam.pending_scans.pop_front();
+            if (++cam.sl_n % 100 == 0) {
+                auto med = [](std::vector<double> v, double q) { if (v.empty()) return 0.0; const size_t k = static_cast<size_t>(q * (v.size() - 1));
+                                                                 std::nth_element(v.begin(), v.begin() + static_cast<long>(k), v.end()); return v[k]; };
+                RCLCPP_INFO(this->get_logger(), "[%s] scan leaf (last 100 scans): waited median %.1f p90 %.1f ms, built in %.1f ms, image - scan stamp median %.1f "
+                            "(p10 %.1f, p90 %.1f) ms; no image within tol %zu, no mask %zu, timed out %zu; %zu leaves (%zu at the image border), %.0f points per leaf; "
+                            "motion-compensated %zu leaves, %zu points",
+                            cam.name.c_str(), med(cam.sl_wait_ms, 0.5), med(cam.sl_wait_ms, 0.9), med(cam.sl_build_ms, 0.5), med(cam.sl_dt_ms, 0.5),
+                            med(cam.sl_dt_ms, 0.1), med(cam.sl_dt_ms, 0.9), cam.sl_empty_far, cam.sl_empty_nomask, cam.sl_timeout, cam.sl_leaves, cam.sl_edge,
+                            cam.sl_leaves ? static_cast<double>(cam.sl_pts) / static_cast<double>(cam.sl_leaves) : 0.0, cam.sl_comp_labels, cam.sl_comp_pts);
+                cam.sl_wait_ms.clear(); cam.sl_build_ms.clear(); cam.sl_dt_ms.clear();
+                cam.sl_empty_far = cam.sl_empty_nomask = cam.sl_timeout = cam.sl_leaves = cam.sl_edge = cam.sl_pts = 0;
+                cam.sl_comp_labels = cam.sl_comp_pts = 0;
+            }
+        }
+    }
+
+    void publishScanLeaf(CameraStream& cam, const CameraStream::PendingScan& f, const vision_msgs::msg::Detection2DArray::ConstSharedPtr& det,
+                         const sensor_msgs::msg::Image::ConstSharedPtr& mask) {
+        struct Leaf { int32_t id; int class_idx; bool edge; std::vector<Eigen::Vector3f> pts; };
+        std::vector<Leaf> leaves;
+        Eigen::Matrix4d T_global_depth;
+        if (det && mask && cam.leaf_frame_known && cam.has_aligned_depth_camera_info && (cam.has_depth_color_matrix || !cam.leaf_is_native) &&
+            computeGlobalDepthTransform(cam, cam.leaf_frame_id, cam.leaf_is_native, T_global_depth, stampSec(det->header.stamp))) {
+            const int w = static_cast<int>(mask->width), h = static_cast<int>(mask->height);
+            std::map<int32_t, std::pair<int, bool>> byLabel;   // label -> (class_idx, box at the image border)
+            for (const auto& d : det->detections) {
+                int32_t label = 0;
+                try { label = static_cast<int32_t>(std::stol(d.id)); } catch (...) { continue; }
+                int class_idx = -1;
+                if (!d.results.empty()) {
+                    const auto it = coco_class_to_idx_.find(d.results[0].hypothesis.class_id);
+                    if (it != coco_class_to_idx_.end()) class_idx = it->second;
+                }
+                const double e = yolo_scan_leaf_edge_px_;
+                const bool edge = d.bbox.center.position.x - 0.5 * d.bbox.size_x <= e || d.bbox.center.position.x + 0.5 * d.bbox.size_x >= w - 1 - e ||
+                                  d.bbox.center.position.y - 0.5 * d.bbox.size_y <= e || d.bbox.center.position.y + 0.5 * d.bbox.size_y >= h - 1 - e;
+                byLabel[label] = {class_idx, edge};
+            }
+            // global point at the scan instant -> camera frame at the image instant
+            const Eigen::Matrix4d T_cam_global = (cam.leaf_is_native ? cam.T_color_depth : Eigen::Matrix4d(Eigen::Matrix4d::Identity())) * T_global_depth.inverse();
+            const auto* data = reinterpret_cast<const int32_t*>(mask->data.data());
+            const size_t stepElems = mask->step / sizeof(int32_t);
+            // label under a global point as seen from the image (skew + plumb_bob distortion), 0 = none / outside
+            auto labelAt = [&](const Eigen::Vector3d& pg, double* depth) -> int32_t {
+                const Eigen::Vector4d pc = T_cam_global * Eigen::Vector4d(pg.x(), pg.y(), pg.z(), 1.0);
+                if (pc.z() <= 0.05) return 0;
+                double x = pc.x() / pc.z(), y = pc.y() / pc.z();
+                if (cam.dist_nonzero) {
+                    const auto& k = cam.dist_aligned;   // k1 k2 p1 p2 k3
+                    const double r2 = x * x + y * y, rad = 1.0 + r2 * (k[0] + r2 * (k[1] + r2 * k[4]));
+                    const double xd = x * rad + 2.0 * k[2] * x * y + k[3] * (r2 + 2.0 * x * x);
+                    const double yd = y * rad + k[2] * (r2 + 2.0 * y * y) + 2.0 * k[3] * x * y;
+                    x = xd; y = yd;
+                }
+                const double uf = cam.fx_aligned * x + cam.skew_aligned * y + cam.cx_aligned, vf = cam.fy_aligned * y + cam.cy_aligned;
+                if (uf < 0.0 || vf < 0.0) return 0;
+                const int u = static_cast<int>(uf), v = static_cast<int>(vf);
+                if (u >= w || v >= h) return 0;
+                if (depth) *depth = pc.z();
+                return data[static_cast<size_t>(v) * stepElems + static_cast<size_t>(u)];
+            };
+            // moving YOLO tracks: where each was at the image instant relative to the LiDAR instant
+            const double dt_img = stampSec(det->header.stamp) - (f.t + yolo_scan_leaf_time_offset_);
+            std::vector<std::pair<int32_t, Eigen::Vector3d>> moving;   // (label, shift p_image - p_lidar)
+            if (yolo_scan_leaf_motion_comp_)
+                for (const auto& [label, info] : byLabel) {
+                    const auto it = cam.label_motion.find(label);
+                    if (it == cam.label_motion.end() || it->second.nv < 2 || it->second.edge || info.second) continue;
+                    const auto& m = it->second;
+                    const double sp = m.v.norm();
+                    if (sp < 0.3 || sp > 25.0 || (m.v - m.v_prev).norm() > 1.0 || f.t - m.t > 0.35) continue;
+                    const Eigen::Vector3d sh(m.v.x() * dt_img, m.v.y() * dt_img, 0.0);
+                    if (sh.norm() > 0.03) moving.emplace_back(label, sh);
+                }
+            std::map<int32_t, std::vector<std::pair<float, Eigen::Vector3f>>> ptsByLabel;   // (camera depth, global point)
+            std::set<int32_t> compensated;
+            for (const auto& pt : f.cloud->points) {
+                const Eigen::Vector3d pg(pt.x, pt.y, pt.z);
+                double depth = 0.0;
+                int32_t label = 0;
+                for (const auto& [ml, sh] : moving)   // a moving track claims the points that were in its mask at the image instant
+                    if (labelAt(pg + sh, &depth) == ml) { label = ml; compensated.insert(ml); ++cam.sl_comp_pts; break; }
+                if (label == 0) {
+                    label = labelAt(pg, &depth);
+                    // a moving track's points are taken only through its compensated lookup above
+                    if (label != 0 && std::any_of(moving.begin(), moving.end(), [&](const auto& m) { return m.first == label; })) label = 0;
+                }
+                if (label == 0 || !byLabel.count(label)) continue;
+                ptsByLabel[label].emplace_back(static_cast<float>(depth), Eigen::Vector3f(pt.x, pt.y, pt.z));
+            }
+            cam.sl_comp_labels += compensated.size();
+            for (auto& [label, pv] : ptsByLabel) {
+                if (static_cast<int>(pv.size()) < yolo_leaf_min_points_) continue;
+                Leaf leaf{label, byLabel.at(label).first, byLabel.at(label).second, {}};
+                if (yolo_leaf_connected_) {   // the object's own connected part: background seen at the mask's edges drops out
+                    std::vector<Eigen::Vector3f> q;
+                    std::vector<float> ds;
+                    q.reserve(pv.size()); ds.reserve(pv.size());
+                    for (const auto& dp : pv) { q.push_back(dp.second); ds.push_back(dp.first); }
+                    std::nth_element(ds.begin(), ds.begin() + static_cast<long>(ds.size() / 2), ds.end());
+                    const double r = std::max(yolo_leaf_connect_radius_, yolo_leaf_connect_radius_per_m_ * ds[ds.size() / 2]);
+                    const auto keep = largestConnected(q, r);
+                    for (size_t i = 0; i < q.size(); ++i) if (keep[i]) leaf.pts.push_back(q[i]);
+                } else {
+                    for (const auto& dp : pv) leaf.pts.push_back(dp.second);
+                }
+                if (static_cast<int>(leaf.pts.size()) < yolo_leaf_min_points_) continue;
+                ++cam.sl_leaves; cam.sl_edge += leaf.edge ? 1 : 0; cam.sl_pts += leaf.pts.size();
+                leaves.push_back(std::move(leaf));
+            }
+            // per-track centroid velocity for the next scans (global frame: the robot's own motion is not in it)
+            for (const auto& l : leaves) {
+                Eigen::Vector2d c(0.0, 0.0);
+                for (const auto& q : l.pts) c += Eigen::Vector2d(q.x(), q.y());
+                c /= static_cast<double>(l.pts.size());
+                auto& m = cam.label_motion[l.id];
+                const double dt = f.t - m.t;
+                if (m.t > 0.0 && dt > 0.05 && dt < 0.35 && !m.edge && !l.edge) {
+                    m.v_prev = m.v; m.v = (c - m.c) / dt; ++m.nv;
+                } else {
+                    m.nv = 0; m.v.setZero(); m.v_prev.setZero();
+                }
+                m.t = f.t; m.c = c; m.edge = l.edge;
+            }
+            for (auto it = cam.label_motion.begin(); it != cam.label_motion.end();)
+                it = (f.t - it->second.t > 1.0) ? cam.label_motion.erase(it) : std::next(it);
+        }
+        sensor_msgs::msg::PointCloud2 out;
+        out.header.stamp = f.stamp;
+        out.header.frame_id = global_frame_;
+        sensor_msgs::PointCloud2Modifier mod(out);
+        mod.setPointCloud2Fields(6, "x", 1, sensor_msgs::msg::PointField::FLOAT32, "y", 1, sensor_msgs::msg::PointField::FLOAT32,
+                                 "z", 1, sensor_msgs::msg::PointField::FLOAT32, "track_id", 1, sensor_msgs::msg::PointField::FLOAT32,
+                                 "class_idx", 1, sensor_msgs::msg::PointField::FLOAT32, "edge", 1, sensor_msgs::msg::PointField::FLOAT32);
+        size_t n = 0;
+        for (const auto& l : leaves) n += l.pts.size();
+        mod.resize(n);
+        sensor_msgs::PointCloud2Iterator<float> ox(out, "x"), oy(out, "y"), oz(out, "z"), oid(out, "track_id"), ocls(out, "class_idx"), oe(out, "edge");
+        for (const auto& l : leaves)
+            for (const auto& q : l.pts) {
+                *ox = q.x(); *oy = q.y(); *oz = q.z(); *oid = static_cast<float>(l.id); *ocls = static_cast<float>(l.class_idx); *oe = l.edge ? 1.f : 0.f;
+                ++ox; ++oy; ++oz; ++oid; ++ocls; ++oe;
+            }
+        cam.pub_semantic_leaves->publish(out);
     }
 
     void resolvePendingLeaves(CameraStream& cam) {
@@ -2596,7 +2838,7 @@ private:
         }
         global_cloud.width = static_cast<uint32_t>(global_cloud.points.size());
         global_cloud.height = 1;
-        if (yolo_leaf_lidar_beyond_depth_) {
+        if (yolo_leaf_lidar_beyond_depth_ || yolo_scan_leaf_) {
             // the same wall strip as the published cloud (pass 5): a leaf is matched against clusters of that cloud,
             // and a thin object in front of a wall (a parked bike) has fewer returns in its YOLO box than the wall
             // behind it, so with the wall left in the leaf's depth mode lands on the wall, where no cluster exists
@@ -2609,6 +2851,12 @@ private:
             if (!lidar_leaf_ring_.empty() && lidar_leaf_stamp_ < lidar_leaf_ring_.back().first - 1.0) lidar_leaf_ring_.clear();
             lidar_leaf_ring_.emplace_back(lidar_leaf_stamp_, std::make_shared<const pcl::PointCloud<pcl::PointXYZ>>(lidar_leaf_cloud_));
             while (lidar_leaf_ring_.size() > 5) lidar_leaf_ring_.pop_front();
+            if (yolo_scan_leaf_)
+                for (auto& cam : cameras_) {
+                    if (!cam->pub_semantic_leaves) continue;
+                    cam->pending_scans.push_back({lidar_leaf_stamp_, lidar_msg->header.stamp, lidar_leaf_ring_.back().second});
+                    resolveScanLeaves(*cam);
+                }
         }
 
         const auto tp4 = std::chrono::steady_clock::now();

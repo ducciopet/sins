@@ -68,6 +68,7 @@ struct SourceResult {
     std::vector<Obb> boxes;
     std::vector<std::vector<int>> box_points;   // indices into pts of each kept box's cluster
     std::vector<std::string> box_class;         // YOLO class name per box, only set for "<camera>_yolo" leaf sources (else empty)
+    std::vector<char> box_edge;                  // leaf sources: 1 = the detection was cut by the image border (scan leaf "edge" field)
     std::vector<int> box_track_id;               // YOLO 2D (ByteTrack) track id per box, only set for "<camera>_yolo" leaf sources (else -1) — see onLeaves()'s own comment on why this used to be discarded
     std::vector<Eigen::Vector3f> pts;           // all input points
     std::vector<int> point_cluster;             // cluster index per point, -1 = none/dropped
@@ -282,6 +283,13 @@ public:
         // (people move ~15 cm in 100 ms, less than the distance between two of them); no wait, so no added latency.
         // The leaf-selected parts get the leaf's class. Default off = paper-v2.
         fusion_retro_leaves_ = declare_parameter<bool>("fusion_retro_leaves", false);
+        // > 0 (scan leaves, preprocessing yolo_scan_leaf): a scan waits up to this [s] (wall clock, from its own
+        // arrival) for the YOLO leaves stamped with ITS OWN stamp, and only for them (camera clouds already there are
+        // fused, later ones are not waited for). 0 = paper-v2 behaviour (fusion_timeout_sec / late leaves).
+        fusion_leaf_wait_sec_ = declare_parameter<double>("fusion_leaf_wait_sec", 0.0);
+        // true: a leaf whose detection touches the image border (field "edge") gives its class but never cuts: the
+        // camera saw only part of the object, the LiDAR may see the rest outside the image
+        fusion_edge_leaves_class_only_ = declare_parameter<bool>("fusion_edge_leaves_class_only", false);
         tracks_topic_ = declare_parameter<std::string>("tracks_topic", "/sins/tracker/tracks");
         // true: a refining leaf (iou association) also absorbs the OTHER unclaimed fused objects that lie inside it
         // (>= camera_min_points and >= yolo_refine_merge_min_inside of their points within the leaf box + margin)
@@ -340,7 +348,7 @@ public:
         fused_pub_ = create_publisher<vision_msgs::msg::Detection3DArray>("/sins/dbscan_detector/fused/detections3d", rclcpp::QoS(10));
         fused_markers_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>("/sins/dbscan_detector/fused/boxes_markers", rclcpp::QoS(10));
         fused_cloud_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("/sins/dbscan_detector/fused/clusters", rclcpp::SensorDataQoS());
-        fusion_timer_ = create_wall_timer(std::chrono::milliseconds(20), [this] { tryFuse(); });
+        fusion_timer_ = create_wall_timer(std::chrono::milliseconds(fusion_leaf_wait_sec_ > 0.0 ? 5 : 20), [this] { tryFuse(); });
 
         int color_idx = 0;
         for (const auto& name : camera_names_) {
@@ -745,6 +753,13 @@ private:
         // first point since every point of one leaf shares its source detection's class by construction.
         std::map<int, std::vector<int>> by_id;
         std::map<int, int> class_by_id;
+        std::map<int, char> edge_by_id;
+        bool has_edge = false;
+        for (const auto& fld : cloud->fields) has_edge |= fld.name == "edge";
+        if (has_edge) {
+            sensor_msgs::PointCloud2ConstIterator<float> iid2(*cloud, "track_id"), ie(*cloud, "edge");
+            for (; iid2 != iid2.end(); ++iid2, ++ie) edge_by_id.emplace(static_cast<int>(*iid2), *ie > 0.5f ? 1 : 0);
+        }
         sensor_msgs::PointCloud2ConstIterator<float> ix(*cloud, "x"), iy(*cloud, "y"), iz(*cloud, "z"), iid(*cloud, "track_id"),
             icls(*cloud, "class_idx");
         for (; ix != ix.end(); ++ix, ++iy, ++iz, ++iid, ++icls) {
@@ -769,6 +784,8 @@ private:
             const int cidx = class_by_id.at(id);
             res->box_class.push_back(cidx >= 0 && cidx < static_cast<int>(class_names_.size()) ? class_names_[static_cast<size_t>(cidx)] : "");
             res->box_track_id.push_back(id);
+            const auto e = edge_by_id.find(id);
+            res->box_edge.push_back(e != edge_by_id.end() ? e->second : 0);
         }
         res->num_clusters = res->boxes.size();
         const std::string name = cam.name + "_yolo";
@@ -831,6 +848,10 @@ private:
     size_t late_class_only_ = 0;   // late leaves that gave their class without a geometric cut (diagnostic)
     bool fusion_late_leaves_motion_comp_{false};
     bool fusion_retro_leaves_{false};
+    double fusion_leaf_wait_sec_{0.0};
+    bool fusion_edge_leaves_class_only_{false};
+    size_t edge_class_only_ = 0, leaf_wait_ticks_ = 0, leaf_wait_missed_ = 0;   // diagnostics
+    std::vector<double> leaf_wait_ms_;
     struct RetroScan { double stamp = -1.0; std::vector<std::vector<Eigen::Vector3f>> objs; } retro_prev_;
     size_t retro_seeded_leaves_ = 0, retro_splits_ = 0, retro_parts_ = 0;   // diagnostics
     double fusion_late_leaves_track_radius_{1.5};
@@ -913,8 +934,30 @@ private:
                 if (pending_.cams.count(src)) ++present;
             }
         }
-        const bool complete = present >= expected;
+        bool complete = present >= expected;
         const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - pending_.arrived).count();
+        if (fusion_leaf_wait_sec_ > 0.0) {   // wait only for the leaves of this very scan
+            bool all = true;
+            for (const auto& kv : cameras_) {
+                if (!(wall - kv.second.leaves_seen < 1.0)) continue;
+                const auto it = pending_.cam_stamp.find(kv.first + "_yolo");
+                if (it == pending_.cam_stamp.end() || std::abs(it->second - pending_.stamp) > 1e-3) { all = false; break; }
+            }
+            if (all || waited > fusion_leaf_wait_sec_) {
+                ++leaf_wait_ticks_; leaf_wait_missed_ += all ? 0 : 1; leaf_wait_ms_.push_back(1000.0 * waited);
+                if (leaf_wait_ms_.size() >= 100) {
+                    std::nth_element(leaf_wait_ms_.begin(), leaf_wait_ms_.begin() + 50, leaf_wait_ms_.end());
+                    const double med = leaf_wait_ms_[50];
+                    std::nth_element(leaf_wait_ms_.begin(), leaf_wait_ms_.begin() + 90, leaf_wait_ms_.end());
+                    RCLCPP_INFO(get_logger(), "leaf wait: %zu scans, own-scan leaves missed %zu; waited median %.1f ms, p90 %.1f ms (last 100); "
+                                "edge leaves class-only %zu", leaf_wait_ticks_, leaf_wait_missed_, med, leaf_wait_ms_[90], edge_class_only_);
+                    leaf_wait_ms_.clear();
+                }
+                fuseAndPublish();
+                pending_.active = false;
+            }
+            return;
+        }
         if (complete || waited > fusion_timeout_sec_) {
             fuseAndPublish();
             pending_.active = false;
@@ -1559,6 +1602,9 @@ private:
                 auto& ok = leaf_geom_ok[src];
                 const bool late = std::abs(age) > fusion_stamp_tolerance_;
                 ok.assign(ly->second->boxes.size(), late ? 0 : 1);
+                if (fusion_edge_leaves_class_only_)
+                    for (size_t li = 0; li < ok.size() && li < ly->second->box_edge.size(); ++li)
+                        if (ly->second->box_edge[li]) { ok[li] = 0; ++edge_class_only_; }
                 if (!late || !fusion_late_leaves_motion_comp_ || tracks_.empty()) continue;
                 auto comp = std::make_shared<SourceResult>(*ly->second);   // pending_ owns a shared copy: never mutate the original
                 for (size_t li = 0; li < comp->boxes.size(); ++li) {
