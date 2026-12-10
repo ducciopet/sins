@@ -1,5 +1,6 @@
 yolo_seg_track_detector:
   ros__parameters:
+    outputs_only: true  # v4 scan leaf: detections+mask first, no annotated image
     # -----------------------------------------------------------------------
     # Phase 2 prototype (see ../../README.md's phase plan) — instance
     # segmentation + tracking, run on every camera in camera_names (each with

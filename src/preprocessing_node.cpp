@@ -772,6 +772,7 @@ private:
                              std::chrono::steady_clock::time_point queued = std::chrono::steady_clock::now(); };
         std::deque<PendingScan> pending_scans;
         std::string leaf_frame_id; bool leaf_is_native = true, leaf_frame_known = false;
+        double image_time_offset = 0.0;
         std::vector<double> sl_wait_ms, sl_build_ms, sl_dt_ms;      // diagnostics, logged every 100 scans
         struct LabelMotion { double t = -1.0; Eigen::Vector2d c{0.0, 0.0}, v{0.0, 0.0}, v_prev{0.0, 0.0}; int nv = 0; bool edge = true; };
         std::map<int32_t, LabelMotion> label_motion;   // per YOLO track id: last leaf centroid and velocity (scan leaf)
@@ -1018,6 +1019,10 @@ private:
         // RealSense/ZED); default the global depth_min_value/depth_max_value
         cam->depth_min = p("depth_min_value", depth_min_);
         cam->depth_max = p("depth_max_value", depth_max_);
+        // [s] true capture time of this camera's colour image minus its header stamp (scan leaf only). A sensor /
+        // dataset timing constant, measured by projecting the LiDAR onto the images (CODa stereo bags: +0.1, the
+        // conversion stamps frame i with scan i but frame i shows the scene of scan i+1). 0 = stamps are right.
+        cam->image_time_offset = p("image_time_offset", 0.0);
         cam->ground_mask_topic = p("ground_mask_topic", std::string(""));
         cam->yolo_detections_topic = p("yolo_detections_topic", std::string(""));
         cam->yolo_mask_topic = p("yolo_mask_topic", std::string(""));
@@ -2109,16 +2114,17 @@ private:
             const double tt = f.t + yolo_scan_leaf_time_offset_;   // when the LiDAR looks where the camera looks
             vision_msgs::msg::Detection2DArray::ConstSharedPtr det;
             double newest = -1e18;
+            const double io = cam.image_time_offset;
             for (const auto& d : cam.yolo_ring) {
-                const double td = stampSec(d->header.stamp);
+                const double td = stampSec(d->header.stamp) + io;
                 newest = std::max(newest, td);
-                if (!det || std::abs(td - tt) < std::abs(stampSec(det->header.stamp) - tt)) det = d;
+                if (!det || std::abs(td - tt) < std::abs(stampSec(det->header.stamp) + io - tt)) det = d;
             }
             sensor_msgs::msg::Image::ConstSharedPtr mask;
             if (det)
                 for (const auto& m : cam.yolo_mask_ring)
                     if (std::abs(stampSec(m->header.stamp) - stampSec(det->header.stamp)) < 1e-3) mask = m;
-            const double gap = det ? std::abs(stampSec(det->header.stamp) - tt) : 1e9;
+            const double gap = det ? std::abs(stampSec(det->header.stamp) + io - tt) : 1e9;
             const bool near = gap <= yolo_scan_leaf_tol_;
             const bool certain = det && (newest >= tt || gap <= 0.5 * minPeriod(cam.yolo_ring));
             const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - f.queued).count();
@@ -2130,7 +2136,7 @@ private:
             const auto t0 = std::chrono::steady_clock::now();
             publishScanLeaf(cam, f, usable ? det : nullptr, usable ? mask : nullptr);
             cam.sl_build_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-            if (usable) cam.sl_dt_ms.push_back(1000.0 * (stampSec(det->header.stamp) - tt));
+            if (usable) cam.sl_dt_ms.push_back(1000.0 * (stampSec(det->header.stamp) + io - tt));
             cam.pending_scans.pop_front();
             if (++cam.sl_n % 100 == 0) {
                 auto med = [](std::vector<double> v, double q) { if (v.empty()) return 0.0; const size_t k = static_cast<size_t>(q * (v.size() - 1));
@@ -2154,7 +2160,7 @@ private:
         std::vector<Leaf> leaves;
         Eigen::Matrix4d T_global_depth;
         if (det && mask && cam.leaf_frame_known && cam.has_aligned_depth_camera_info && (cam.has_depth_color_matrix || !cam.leaf_is_native) &&
-            computeGlobalDepthTransform(cam, cam.leaf_frame_id, cam.leaf_is_native, T_global_depth, stampSec(det->header.stamp))) {
+            computeGlobalDepthTransform(cam, cam.leaf_frame_id, cam.leaf_is_native, T_global_depth, stampSec(det->header.stamp) + cam.image_time_offset)) {
             const int w = static_cast<int>(mask->width), h = static_cast<int>(mask->height);
             std::map<int32_t, std::pair<int, bool>> byLabel;   // label -> (class_idx, box at the image border)
             for (const auto& d : det->detections) {
@@ -2194,7 +2200,7 @@ private:
                 return data[static_cast<size_t>(v) * stepElems + static_cast<size_t>(u)];
             };
             // moving YOLO tracks: where each was at the image instant relative to the LiDAR instant
-            const double dt_img = stampSec(det->header.stamp) - (f.t + yolo_scan_leaf_time_offset_);
+            const double dt_img = stampSec(det->header.stamp) + cam.image_time_offset - (f.t + yolo_scan_leaf_time_offset_);
             std::vector<std::pair<int32_t, Eigen::Vector3d>> moving;   // (label, shift p_image - p_lidar)
             if (yolo_scan_leaf_motion_comp_)
                 for (const auto& [label, info] : byLabel) {

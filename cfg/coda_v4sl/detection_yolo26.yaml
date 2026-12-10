@@ -1,5 +1,6 @@
 yolo_seg_track_detector:
   ros__parameters:
+    outputs_only: true  # v4 scan leaf: detections+mask first, no annotated image
     # -----------------------------------------------------------------------
     # Same node/script as detection.yaml (yolo_seg_track_detector.py is
     # entirely weights_path/topic-driven, no model-specific code) — this is

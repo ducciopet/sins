@@ -290,6 +290,10 @@ public:
         // true: a leaf whose detection touches the image border (field "edge") gives its class but never cuts: the
         // camera saw only part of the object, the LiDAR may see the rest outside the image
         fusion_edge_leaves_class_only_ = declare_parameter<bool>("fusion_edge_leaves_class_only", false);
+        // true: the leaf cuts its object by FOOTPRINT only (any height): a mask misses thin parts (legs, a bike's
+        // frame, a car's wheels at the mask resolution) and the points above/below the leaf's own height range
+        // belong to the same body. Two bodies are not stacked in a footprint in these scenes.
+        yolo_refine_footprint_cut_ = declare_parameter<bool>("yolo_refine_footprint_cut", false);
         tracks_topic_ = declare_parameter<std::string>("tracks_topic", "/sins/tracker/tracks");
         // true: a refining leaf (iou association) also absorbs the OTHER unclaimed fused objects that lie inside it
         // (>= camera_min_points and >= yolo_refine_merge_min_inside of their points within the leaf box + margin)
@@ -850,6 +854,7 @@ private:
     bool fusion_retro_leaves_{false};
     double fusion_leaf_wait_sec_{0.0};
     bool fusion_edge_leaves_class_only_{false};
+    bool yolo_refine_footprint_cut_{false};
     size_t edge_class_only_ = 0, leaf_wait_ticks_ = 0, leaf_wait_missed_ = 0;   // diagnostics
     std::vector<double> leaf_wait_ms_;
     struct RetroScan { double stamp = -1.0; std::vector<std::vector<Eigen::Vector3f>> objs; } retro_prev_;
@@ -1807,7 +1812,7 @@ private:
                     auto inLeaf = [&](const Eigen::Vector3f& q) {
                         const Eigen::Vector3d d = Rl * (q.cast<double>() - lb.center);
                         return std::abs(d.x()) <= lb.size.x() * 0.5 + yolo_refine_margin_ && std::abs(d.y()) <= lb.size.y() * 0.5 + yolo_refine_margin_ &&
-                               std::abs(d.z()) <= lb.size.z() * 0.5 + yolo_refine_margin_;
+                               (yolo_refine_footprint_cut_ || std::abs(d.z()) <= lb.size.z() * 0.5 + yolo_refine_margin_);
                     };
                     // Fragments of the same object inside this leaf join it before the cut (see yolo_refine_merge_fragments).
                     // Merged into a candidate copy first: if the cut below rejects it, the fragments stay as they were.

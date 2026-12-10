@@ -193,6 +193,12 @@ class YoloSegTrackDetector(Node):
         # ship inside the installed ultralytics package, resolved by name.
         # Only used when enable_tracking (below) is true.
         self.tracker = str(self.declare_parameter('tracker', 'bytetrack.yaml').value)
+        # false (default, unchanged): annotated image drawn and published (raw + JPEG) BEFORE the mask and the
+        # detections. true: detections and mask are published first, right after inference; the annotated image
+        # (visualisation only, nothing in SINS reads it) is not drawn at all. Cuts the camera->leaf delay that
+        # the scan leaf (preprocessing yolo_scan_leaf) has to wait for.
+        self.outputs_only = bool(self.declare_parameter('outputs_only', False).value)
+        self._stage_ms = []
         # true (default, existing behavior unchanged): model.track(),
         # persistent ids via self.tracker. false: plain model.predict(), no
         # tracker at all — no persist state, no tracker dependency, nothing
@@ -368,6 +374,31 @@ class YoloSegTrackDetector(Node):
 
     def _process_frame(self, ctx, img_bgr, header):
         start_time = time.time()
+        if self.outputs_only:
+            try:
+                annotated, detections, mask_label = self.infer_and_annotate(ctx, img_bgr, header)
+                t1 = time.time()
+                ctx.mask_pub.publish(_to_image_msg(mask_label, "32SC1", header))
+                det_array = Detection2DArray()
+                det_array.header = header
+                det_array.detections = detections
+                ctx.det_pub.publish(det_array)
+                t2 = time.time()
+                st = header.stamp.sec + header.stamp.nanosec * 1e-9
+                self._stage_ms.append((1000 * (t1 - start_time), 1000 * (t2 - t1), 1000 * (t2 - st) if st > 0 else 0.0))
+                if len(self._stage_ms) >= 100:
+                    a = np.array(self._stage_ms)
+                    self.get_logger().info(
+                        f"[outputs_only] last 100 frames: inference+mask {np.median(a[:, 0]):.1f} ms (p90 {np.percentile(a[:, 0], 90):.1f}), "
+                        f"publish {np.median(a[:, 1]):.1f} ms, published - image stamp {np.median(a[:, 2]):.1f} ms (p90 {np.percentile(a[:, 2], 90):.1f})")
+                    self._stage_ms = []
+            except Exception:
+                import traceback
+                self.get_logger().error(f"[{ctx.name}] Error in inference:\n{traceback.format_exc()}")
+            time_msg = Float64()
+            time_msg.data = float(time.time() - start_time)
+            ctx.time_pub.publish(time_msg)
+            return
         try:
             annotated, detections, mask_label = self.infer_and_annotate(ctx, img_bgr, header)
 
@@ -432,7 +463,7 @@ class YoloSegTrackDetector(Node):
         # when boxes.id is set) in one call either way — no need to
         # hand-roll PIL/cv2 drawing like yolov11_detector.py's postprocess()
         # does for plain boxes.
-        annotated = result.plot()
+        annotated = None if self.outputs_only else result.plot()
 
         h, w = img_bgr.shape[:2]
         mask_label = np.zeros((h, w), dtype=np.int32)
