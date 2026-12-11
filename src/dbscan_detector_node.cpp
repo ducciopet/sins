@@ -294,6 +294,12 @@ public:
         // frame, a car's wheels at the mask resolution) and the points above/below the leaf's own height range
         // belong to the same body. Two bodies are not stacked in a footprint in these scenes.
         yolo_refine_footprint_cut_ = declare_parameter<bool>("yolo_refine_footprint_cut", false);
+        // v4 (11/12, V7c diagnosis): a piece left over by a leaf cut whose horizontal centre lies over the kept object's
+        // footprint (+ yolo_refine_rejoin_margin) rejoins it instead of becoming an object of its own: two objects do not
+        // stand stacked on one footprint. V7c: the mask misses the top of a person (head, shoulders, a carried object), the
+        // leftover 0.4 m slab above the body became a second track that swapped identity with the person every few frames.
+        yolo_refine_rejoin_stacked_ = declare_parameter<bool>("yolo_refine_rejoin_stacked", false);
+        yolo_refine_rejoin_margin_ = declare_parameter<double>("yolo_refine_rejoin_margin", 0.30);
         tracks_topic_ = declare_parameter<std::string>("tracks_topic", "/sins/tracker/tracks");
         // true: a refining leaf (iou association) also absorbs the OTHER unclaimed fused objects that lie inside it
         // (>= camera_min_points and >= yolo_refine_merge_min_inside of their points within the leaf box + margin)
@@ -855,6 +861,9 @@ private:
     double fusion_leaf_wait_sec_{0.0};
     bool fusion_edge_leaves_class_only_{false};
     bool yolo_refine_footprint_cut_{false};
+    bool yolo_refine_rejoin_stacked_{false};
+    double yolo_refine_rejoin_margin_{0.30};
+    size_t rejoined_stacked_{0};
     size_t edge_class_only_ = 0, leaf_wait_ticks_ = 0, leaf_wait_missed_ = 0;   // diagnostics
     std::vector<double> leaf_wait_ms_;
     struct RetroScan { double stamp = -1.0; std::vector<std::vector<Eigen::Vector3f>> objs; } retro_prev_;
@@ -1245,9 +1254,9 @@ private:
         if (late_leaf_age_ms_.size() >= 100) {
             std::sort(late_leaf_age_ms_.begin(), late_leaf_age_ms_.end());
             RCLCPP_INFO(get_logger(), "fused leaves: scan - leaf stamp median %.1f ms, p90 %.1f ms (100 leaf sets); late leaves class-only so far: %zu, "
-                        "motion-compensated: %zu; fragments merged into a leaf: %zu; retro: %zu seeded leaves, %zu clusters split into %zu parts",
+                        "motion-compensated: %zu; fragments merged into a leaf: %zu; retro: %zu seeded leaves, %zu clusters split into %zu parts; stacked pieces rejoined: %zu",
                         late_leaf_age_ms_[50], late_leaf_age_ms_[90], late_class_only_, late_compensated_, fragments_merged_,
-                        retro_seeded_leaves_, retro_splits_, retro_parts_);
+                        retro_seeded_leaves_, retro_splits_, retro_parts_, rejoined_stacked_);
             late_leaf_age_ms_.clear();
         }
         if (split_masked_ && pending_.lidar) undoMaskedSplits();
@@ -1886,6 +1895,7 @@ private:
                     const EpsRange& rest_eps = cameraOnlySingleSource ? camera_eps_ : lidar_eps_;
                     const int rest_min_points = cameraOnlySingleSource ? camera_min_points_ : lidar_min_points_;
                     std::vector<Fused> remainder;
+                    std::vector<Eigen::Vector3f> rejoin;   // yolo_refine_rejoin_stacked: leftover pieces over the kept footprint
                     if (yolo_keep_rest_ && static_cast<int>(rest.size()) >= rest_min_points) {
                         std::vector<float> re(rest.size()), rez(rest.size());
                         for (size_t q = 0; q < rest.size(); ++q) {
@@ -1901,9 +1911,30 @@ private:
                             Eigen::Vector3d cc = Eigen::Vector3d::Zero();
                             for (const auto& q : cp) cc += q.cast<double>();
                             cc /= static_cast<double>(cp.size());
+                            if (yolo_refine_rejoin_stacked_) {   // stacked over the kept object's footprint: part of it
+                                const Eigen::Matrix3d Rp = pbox.rotation.toRotationMatrix().transpose();
+                                const Eigen::Vector3d dl = Rp * (cc - pbox.center);
+                                if (std::abs(dl.x()) <= pbox.size.x() * 0.5 + yolo_refine_rejoin_margin_ &&
+                                    std::abs(dl.y()) <= pbox.size.y() * 0.5 + yolo_refine_rejoin_margin_) {
+                                    rejoin.insert(rejoin.end(), cp.begin(), cp.end());
+                                    ++rejoined_stacked_;
+                                    continue;
+                                }
+                            }
                             Obb cb = obf::computeObb(cp, cidx, yaw_only_, yaw_only_ ? localUp(floor_planes_, cc) : Eigen::Vector3d::UnitZ());
                             if (boxOk(cb, cp)) remainder.push_back({cb, std::move(cp), omask, false, ""});
                         }
+                    }
+                    if (!rejoin.empty()) {   // the kept object grows by the stacked pieces (box recomputed; kept as is if no longer plausible)
+                        std::vector<Eigen::Vector3f> grown = inside;
+                        grown.insert(grown.end(), rejoin.begin(), rejoin.end());
+                        std::vector<int> gidx(grown.size());
+                        std::iota(gidx.begin(), gidx.end(), 0);
+                        Eigen::Vector3d gc = Eigen::Vector3d::Zero();
+                        for (const auto& q : grown) gc += q.cast<double>();
+                        gc /= static_cast<double>(grown.size());
+                        Obb gb = obf::computeObb(grown, gidx, yaw_only_, yaw_only_ ? localUp(floor_planes_, gc) : Eigen::Vector3d::UnitZ());
+                        if (boxOk(gb, grown)) { pbox = gb; inside = std::move(grown); }
                     }
                     for (size_t fj : absorb) {   // the cut was accepted: the fragments are now part of this object
                         o.mask |= fused[fj].mask;
