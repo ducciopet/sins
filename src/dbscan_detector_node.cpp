@@ -300,6 +300,17 @@ public:
         // leftover 0.4 m slab above the body became a second track that swapped identity with the person every few frames.
         yolo_refine_rejoin_stacked_ = declare_parameter<bool>("yolo_refine_rejoin_stacked", false);
         yolo_refine_rejoin_margin_ = declare_parameter<double>("yolo_refine_rejoin_margin", 0.30);
+        // yolo_refine_cut_gated (default false = paper-v2 / V7 behaviour: an on-time leaf always cuts its object). true: the
+        // leaf cuts only with physical evidence that the object is merged with something else, otherwise it labels the
+        // object and absorbs its fragments without removing any point. V7d cut audit (11/12): 86% of the person cuts
+        // acted on boxes that already fitted the person (~1% merged), and a mask narrower than the body removed points
+        // from it. Evidence (any): (a) >= yolo_refine_cut_gate_min_out of the object's points lie outside the leaf's
+        // FOOTPRINT (+ yolo_refine_margin), and at least camera_min_points of them: merged sideways; (b) the object is taller
+        // than the leaf by > yolo_refine_cut_gate_height_margin: merged with something above/below; (c) another leaf of the
+        // same camera and scan has its centre inside the object's footprint: one cluster, several masks.
+        yolo_refine_cut_gated_ = declare_parameter<bool>("yolo_refine_cut_gated", false);
+        yolo_refine_cut_gate_min_out_ = declare_parameter<double>("yolo_refine_cut_gate_min_out", 0.20);
+        yolo_refine_cut_gate_height_margin_ = declare_parameter<double>("yolo_refine_cut_gate_height_margin", 1.0);
         tracks_topic_ = declare_parameter<std::string>("tracks_topic", "/sins/tracker/tracks");
         // true: a refining leaf (iou association) also absorbs the OTHER unclaimed fused objects that lie inside it
         // (>= camera_min_points and >= yolo_refine_merge_min_inside of their points within the leaf box + margin)
@@ -864,6 +875,9 @@ private:
     bool yolo_refine_rejoin_stacked_{false};
     double yolo_refine_rejoin_margin_{0.30};
     size_t rejoined_stacked_{0};
+    bool yolo_refine_cut_gated_{false};
+    double yolo_refine_cut_gate_min_out_{0.20}, yolo_refine_cut_gate_height_margin_{1.0};
+    size_t cut_gate_kept_{0}, cut_gate_side_{0}, cut_gate_tall_{0}, cut_gate_multi_{0};
     size_t edge_class_only_ = 0, leaf_wait_ticks_ = 0, leaf_wait_missed_ = 0;   // diagnostics
     std::vector<double> leaf_wait_ms_;
     struct RetroScan { double stamp = -1.0; std::vector<std::vector<Eigen::Vector3f>> objs; } retro_prev_;
@@ -1254,9 +1268,11 @@ private:
         if (late_leaf_age_ms_.size() >= 100) {
             std::sort(late_leaf_age_ms_.begin(), late_leaf_age_ms_.end());
             RCLCPP_INFO(get_logger(), "fused leaves: scan - leaf stamp median %.1f ms, p90 %.1f ms (100 leaf sets); late leaves class-only so far: %zu, "
-                        "motion-compensated: %zu; fragments merged into a leaf: %zu; retro: %zu seeded leaves, %zu clusters split into %zu parts; stacked pieces rejoined: %zu",
+                        "motion-compensated: %zu; fragments merged into a leaf: %zu; retro: %zu seeded leaves, %zu clusters split into %zu parts; stacked pieces rejoined: %zu; "
+                        "gated cut: kept whole %zu, cut sideways %zu / tall %zu / multi-leaf %zu",
                         late_leaf_age_ms_[50], late_leaf_age_ms_[90], late_class_only_, late_compensated_, fragments_merged_,
-                        retro_seeded_leaves_, retro_splits_, retro_parts_, rejoined_stacked_);
+                        retro_seeded_leaves_, retro_splits_, retro_parts_, rejoined_stacked_,
+                        cut_gate_kept_, cut_gate_side_, cut_gate_tall_, cut_gate_multi_);
             late_leaf_age_ms_.clear();
         }
         if (split_masked_ && pending_.lidar) undoMaskedSplits();
@@ -1843,7 +1859,32 @@ private:
                     }
                     const std::vector<Eigen::Vector3f>& opts = absorb.empty() ? o.pts : merged_pts;
                     std::vector<Eigen::Vector3f> inside, rest;
-                    if (by_points) {
+                    // yolo_refine_cut_gated: cut only with evidence of a merge (see the parameter's comment)
+                    bool do_cut = true;
+                    if (yolo_refine_cut_gated_ && !by_points && !nested) {
+                        size_t out_h = 0;
+                        for (const auto& q : opts) {
+                            const Eigen::Vector3d d = Rl * (q.cast<double>() - lb.center);
+                            if (std::abs(d.x()) > lb.size.x() * 0.5 + yolo_refine_margin_ || std::abs(d.y()) > lb.size.y() * 0.5 + yolo_refine_margin_) ++out_h;
+                        }
+                        const bool side = static_cast<int>(out_h) >= camera_min_points_ &&
+                                          static_cast<double>(out_h) >= yolo_refine_cut_gate_min_out_ * static_cast<double>(opts.size());
+                        const bool tall = o.box.size.z() > lb.size.z() + yolo_refine_cut_gate_height_margin_;
+                        bool multi = false;
+                        const Eigen::Matrix3d Ro = o.box.rotation.toRotationMatrix().transpose();
+                        for (size_t lj = 0; lj < leaves.boxes.size() && !multi; ++lj) {
+                            if (lj == li) continue;
+                            const Eigen::Vector3d d = Ro * (leaves.boxes[lj].center - o.box.center);
+                            multi = std::abs(d.x()) <= o.box.size.x() * 0.5 && std::abs(d.y()) <= o.box.size.y() * 0.5;
+                        }
+                        do_cut = side || tall || multi;
+                        if (side) ++cut_gate_side_;
+                        if (tall) ++cut_gate_tall_;
+                        if (multi) ++cut_gate_multi_;
+                        if (!do_cut) ++cut_gate_kept_;
+                    }
+                    if (!do_cut) inside = opts;   // labelled and joined with its fragments, no point removed
+                    else if (by_points) {
                         for (size_t q = 0; q < o.pts.size(); ++q) (leaf_member[q] ? inside : rest).push_back(o.pts[q]);
                     } else for (const auto& q : opts) (inLeaf(q) ? inside : rest).push_back(q);
                     // Absolute floor (camera_min_points_) AND relative retention floor (see
