@@ -311,6 +311,14 @@ public:
         yolo_refine_cut_gated_ = declare_parameter<bool>("yolo_refine_cut_gated", false);
         yolo_refine_cut_gate_min_out_ = declare_parameter<double>("yolo_refine_cut_gate_min_out", 0.20);
         yolo_refine_cut_gate_height_margin_ = declare_parameter<double>("yolo_refine_cut_gate_height_margin", 1.0);
+        // (a) needs also a pre-cut footprint longer than the class can physically be (a box that fits a person is never
+        // cut sideways): V7d logs, 76% of the person objects with >= 20% outside the mask footprint were <= 1.0 m long.
+        // Classes not listed: no size condition.
+        {
+            const auto cls = declare_parameter<std::vector<std::string>>("yolo_refine_cut_gate_size_classes", std::vector<std::string>{});
+            const auto len = declare_parameter<std::vector<double>>("yolo_refine_cut_gate_size_max_len", std::vector<double>{});
+            for (size_t i = 0; i < std::min(cls.size(), len.size()); ++i) yolo_refine_cut_gate_max_len_[cls[i]] = len[i];
+        }
         tracks_topic_ = declare_parameter<std::string>("tracks_topic", "/sins/tracker/tracks");
         // true: a refining leaf (iou association) also absorbs the OTHER unclaimed fused objects that lie inside it
         // (>= camera_min_points and >= yolo_refine_merge_min_inside of their points within the leaf box + margin)
@@ -877,6 +885,7 @@ private:
     size_t rejoined_stacked_{0};
     bool yolo_refine_cut_gated_{false};
     double yolo_refine_cut_gate_min_out_{0.20}, yolo_refine_cut_gate_height_margin_{1.0};
+    std::map<std::string, double> yolo_refine_cut_gate_max_len_;   // see yolo_refine_cut_gate_size_classes
     size_t cut_gate_kept_{0}, cut_gate_side_{0}, cut_gate_tall_{0}, cut_gate_multi_{0};
     size_t edge_class_only_ = 0, leaf_wait_ticks_ = 0, leaf_wait_missed_ = 0;   // diagnostics
     std::vector<double> leaf_wait_ms_;
@@ -1867,8 +1876,10 @@ private:
                             const Eigen::Vector3d d = Rl * (q.cast<double>() - lb.center);
                             if (std::abs(d.x()) > lb.size.x() * 0.5 + yolo_refine_margin_ || std::abs(d.y()) > lb.size.y() * 0.5 + yolo_refine_margin_) ++out_h;
                         }
+                        const auto ml = yolo_refine_cut_gate_max_len_.find(leaves.box_class[li]);
                         const bool side = static_cast<int>(out_h) >= camera_min_points_ &&
-                                          static_cast<double>(out_h) >= yolo_refine_cut_gate_min_out_ * static_cast<double>(opts.size());
+                                          static_cast<double>(out_h) >= yolo_refine_cut_gate_min_out_ * static_cast<double>(opts.size()) &&
+                                          (ml == yolo_refine_cut_gate_max_len_.end() || std::max(o.box.size.x(), o.box.size.y()) > ml->second);
                         const bool tall = o.box.size.z() > lb.size.z() + yolo_refine_cut_gate_height_margin_;
                         bool multi = false;
                         const Eigen::Matrix3d Ro = o.box.rotation.toRotationMatrix().transpose();

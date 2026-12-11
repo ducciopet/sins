@@ -72,6 +72,8 @@ dbscan_detector_node:
     yolo_refine_cut_gated: true
     yolo_refine_cut_gate_min_out: 0.20
     yolo_refine_cut_gate_height_margin: 1.0
+    yolo_refine_cut_gate_size_classes: [person, bicycle, motorbike, car, truck, bus]   # physical max footprint long side; a box within it is not cut sideways
+    yolo_refine_cut_gate_size_max_len: [1.0, 2.0, 2.5, 5.5, 12.0, 14.0]
     yolo_class_min_height_classes: [car, truck, bus, bicycle]   # bicycle 0.6: annotated bikes 0.98-1.14 m tall, OBSERVED (racked, occluded) mostly above 0.6 (median 0.80); the U-shaped rack hoops that took the bike class median 0.55 (CODa w1: 0.6 keeps 88% of bikes, drops 87% of those); a YOLO class is given only to an object at least this tall (physical minimum of the class): a bollard in front of a van falls inside its box/mask
     yolo_class_min_height_values: [1.1, 1.1, 1.5, 0.6]     # [m] same order: OBSERVED cluster height (above the floor crop, roof partly unseen) — a 1.9 m van shows 1.36-1.46 m on CODa, bollards 0.55-0.9 m
     yolo_refine_nested: false         # tried on CODa (3 reps): +1.6 pts PD found, PD precision 69% -> 60%, false PD 97 -> 143/min: off. true = a YOLO leaf lying INSIDE a larger cluster (a parked bike merged with its rack and neighbours) cuts that cluster to the leaf even when their IoU is below yolo_refine_min_iou (no retention floor, the cut is a part by construction)
