@@ -983,7 +983,8 @@ public:
         //  (b) a confirmed track whose position stays inside the footprint of another track with memory, with no other
         //      dynamic class and no larger than it, for track_vehicle_memory_dup_ticks consecutive ticks (one of the two
         //      matched on each of them: two tracks taking turns on one parked car count too) is a duplicate of the same
-        //      vehicle: the one with fewer hits is retired (the other keeps its id and takes its class if it had none). 0 = (b) off.
+        //      vehicle: a piece (< 60% of the remembered length) is retired, between two vehicle-sized tracks the one with fewer
+        //      hits (the other keeps its id and takes its class if it had none). 0 = (b) off.
         veh_mem_ = declare_parameter<bool>("track_vehicle_memory", false);
         {
             const auto v = declare_parameter<std::vector<std::string>>("track_vehicle_memory_classes", std::vector<std::string>{"car", "truck", "bus"});
@@ -2337,7 +2338,11 @@ private:
             auto hit = tracks_.find(tr.dup_host);
             if (hit == tracks_.end() || hit->second.retired) continue;
             Track& h = hit->second;
-            Track& loser = (tr.hits <= h.hits) ? tr : h;
+            // a piece (shorter than 60% of the host's remembered length) always yields to the vehicle, whatever its
+            // age; between two vehicle-sized tracks the one with fewer hits yields
+            double hl = 0, hw = 0, ux = 0, uy = 0;
+            const bool piece = vehicleFootprint(h, hl, hw, ux, uy) && std::max(tr.size.x, tr.size.y) < 0.6 * 2.0 * hl;
+            Track& loser = (piece || tr.hits <= h.hits) ? tr : h;
             Track& keeper = (&loser == &tr) ? h : tr;
             if (keeper.best_class.empty() && !loser.best_class.empty()) { keeper.best_class = loser.best_class; keeper.class_votes = loser.class_votes; }
             loser.retired = true; loser.missed_in_a_row = 1 << 20;
