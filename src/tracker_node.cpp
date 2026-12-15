@@ -2298,12 +2298,23 @@ private:
             const Track& t = tracks_.at(track_ids[ti]);
             if (t.confirmed && !t.retired && planarSpeed(t.kf.vel()) >= dynamic_speed_thresh_) movers.push_back(ti);
         }
+        std::vector<size_t> classed;
+        for (size_t ti = 0; ti < track_ids.size(); ++ti) {
+            const Track& t = tracks_.at(track_ids[ti]);
+            if (t.confirmed && !t.retired && isDynamicClass(t.best_class) && !veh_mem_classes_.count(t.best_class)) classed.push_back(ti);
+        }
         bool any = false;
         for (const auto& f : fps) {
             const Track& tr = tracks_.at(track_ids[f.ti]);
             const Eigen::Vector3d& c0 = predicted_pos[f.ti];
             const Eigen::Vector3d vh = tr.kf.vel();
             auto claimed = [&](const vision_msgs::msg::Detection3D& d) {
+                // 15/12 (pdprev seq 0 veto: parked bikes out of FOV next to a car): a piece at the predicted position of a
+                // track that already carries another dynamic class (a bicycle, a person), moving or not, stays with it
+                for (size_t oi : classed) {
+                    if (oi == f.ti) continue;
+                    if (std::hypot(predicted_pos[oi].x() - d.bbox.center.position.x, predicted_pos[oi].y() - d.bbox.center.position.y) <= 1.0) return true;
+                }
                 for (size_t mi : movers) {
                     if (mi == f.ti) continue;
                     if (planarSpeed(tracks_.at(track_ids[mi]).kf.vel() - vh) < dynamic_speed_thresh_) continue;
@@ -2509,7 +2520,7 @@ private:
             proof_diag_.fill(0);
         }
         if (veh_mem_)
-            RCLCPP_INFO(get_logger(), "vehicle memory: %zu pieces merged into a remembered vehicle, %zu duplicate tracks retired, %zu pieces left to a track moving differently (total)",
+            RCLCPP_INFO(get_logger(), "vehicle memory: %zu pieces merged into a remembered vehicle, %zu duplicate tracks retired, %zu pieces left to a track moving differently or of another class (total)",
                         veh_mem_merged_, veh_mem_retired_, veh_mem_claimed_);
         if (motion_group_ticks_ > 0) {
             RCLCPP_INFO(get_logger(), "motion-coherent groups: %.2f/tick, %.1f members each, %.3f ms/tick (last 50 ticks)",
