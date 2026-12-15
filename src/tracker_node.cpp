@@ -517,7 +517,7 @@ struct Track {
     double inherit_stamp = -1.0, inherit_speed = 0.0;
     // track_vehicle_memory: (stamp, long side, short side, long-axis yaw) of the matched detections that carried a vehicle
     // class from the camera (on-time leaf), i.e. the views where the box is backed by the mask; and the duplicate streak
-    std::deque<std::array<double, 4>> veh_hist;
+    std::deque<std::array<double, 5>> veh_hist;   // + the view's class length cap
     int dup_ticks = 0, dup_host = -1;
 };
 
@@ -989,6 +989,11 @@ public:
         {
             const auto v = declare_parameter<std::vector<std::string>>("track_vehicle_memory_classes", std::vector<std::string>{"car", "truck", "bus"});
             veh_mem_classes_ = std::set<std::string>(v.begin(), v.end());
+            // 15/12 (VM diagnosis: ~3000 merges per run on 10_w1, moving pedestrians out of FOV lost): a view longer than its
+            // class can be (same table as the detector's cut gate) is an over-merged cluster, not the vehicle; it is not
+            // remembered, and the footprint never exceeds the class length
+            const auto cap = declare_parameter<std::vector<double>>("track_vehicle_memory_class_max_len", std::vector<double>{5.5, 12.0, 14.0});
+            for (size_t i = 0; i < v.size() && i < cap.size(); ++i) veh_mem_cap_[v[i]] = cap[i];
         }
         veh_mem_views_ = declare_parameter<int>("track_vehicle_memory_views", 20);
         veh_mem_quantile_ = declare_parameter<double>("track_vehicle_memory_quantile", 0.8);
@@ -2286,10 +2291,25 @@ private:
         }
         // largest remembered vehicle first
         std::sort(fps.begin(), fps.end(), [](const Fp& a, const Fp& b) { return a.hl > b.hl; });
+        // 15/12: a vehicle never takes a piece that a track moving differently from it is about to claim (a pedestrian
+        // walking past a parked car): confirmed tracks whose velocity differs from the host's by >= the dynamic bar
+        std::vector<size_t> movers;
+        for (size_t ti = 0; ti < track_ids.size(); ++ti) {
+            const Track& t = tracks_.at(track_ids[ti]);
+            if (t.confirmed && !t.retired && planarSpeed(t.kf.vel()) >= dynamic_speed_thresh_) movers.push_back(ti);
+        }
         bool any = false;
         for (const auto& f : fps) {
             const Track& tr = tracks_.at(track_ids[f.ti]);
             const Eigen::Vector3d& c0 = predicted_pos[f.ti];
+            const Eigen::Vector3d vh = tr.kf.vel();
+            auto claimed = [&](const vision_msgs::msg::Detection3D& d) {
+                for (size_t mi : movers) {
+                    if (mi == f.ti) continue;
+                    if (planarSpeed(tracks_.at(track_ids[mi]).kf.vel() - vh) < dynamic_speed_thresh_) continue;
+                    if (std::hypot(predicted_pos[mi].x() - d.bbox.center.position.x, predicted_pos[mi].y() - d.bbox.center.position.y) <= 1.0) return true;
+                }
+                return false; };
             std::vector<size_t> in;
             for (size_t di = 0; di < nd; ++di) {
                 if (owner[di] >= 0) continue;
@@ -2298,6 +2318,7 @@ private:
                 if (isDynamicClass(cls) && !veh_mem_classes_.count(cls) && cls != tr.best_class) continue;
                 if (std::max(d.bbox.size.x, d.bbox.size.y) > 2.0 * f.hl + veh_mem_margin_) continue;
                 if (!insideFootprint(d.bbox.center.position.x, d.bbox.center.position.y, c0.x(), c0.y(), f.hl, f.hw, f.ux, f.uy, veh_mem_margin_)) continue;
+                if (claimed(d)) { ++veh_mem_claimed_; continue; }
                 in.push_back(di);
             }
             if (in.size() < 2) continue;
@@ -2324,6 +2345,7 @@ private:
                 if (f.id == id) continue;
                 const Track& h = tracks_.at(f.id);
                 if (!tr.matched_last_tick && !h.matched_last_tick) continue;   // one of the two must be observed now
+                if (planarSpeed(tr.kf.vel() - h.kf.vel()) >= dynamic_speed_thresh_) continue;   // moves differently: not a piece of it
                 if (isDynamicClass(tr.best_class) && !veh_mem_classes_.count(tr.best_class) && tr.best_class != h.best_class) continue;
                 if (std::max(tr.size.x, tr.size.y) > 2.0 * f.hl + veh_mem_margin_) continue;
                 if (!insideFootprint(p.x(), p.y(), f.c.x(), f.c.y(), f.hl, f.hw, f.ux, f.uy, veh_mem_margin_)) continue;
@@ -2487,8 +2509,8 @@ private:
             proof_diag_.fill(0);
         }
         if (veh_mem_)
-            RCLCPP_INFO(get_logger(), "vehicle memory: %zu pieces merged into a remembered vehicle, %zu duplicate tracks retired (total)",
-                        veh_mem_merged_, veh_mem_retired_);
+            RCLCPP_INFO(get_logger(), "vehicle memory: %zu pieces merged into a remembered vehicle, %zu duplicate tracks retired, %zu pieces left to a track moving differently (total)",
+                        veh_mem_merged_, veh_mem_retired_, veh_mem_claimed_);
         if (motion_group_ticks_ > 0) {
             RCLCPP_INFO(get_logger(), "motion-coherent groups: %.2f/tick, %.1f members each, %.3f ms/tick (last 50 ticks)",
                         group_count_ / 50.0, group_count_ ? static_cast<double>(group_members_) / group_count_ : 0.0, group_ms_ / 50.0);
@@ -4256,16 +4278,21 @@ private:
     size_t absorbed_total_ = 0;
     bool veh_mem_{false};
     std::set<std::string> veh_mem_classes_;
+    std::map<std::string, double> veh_mem_cap_;
     int veh_mem_views_{20}, veh_mem_dup_ticks_{3};
     double veh_mem_quantile_{0.8}, veh_mem_max_len_{14.0}, veh_mem_margin_{0.3};
-    size_t veh_mem_merged_ = 0, veh_mem_retired_ = 0;
+    size_t veh_mem_merged_ = 0, veh_mem_retired_ = 0, veh_mem_claimed_ = 0;
     // track_vehicle_memory: record a mask-backed vehicle view of the matched detection
     void noteVehicle(Track& tr, const vision_msgs::msg::Detection3D& d, double stamp) const {
-        if (!veh_mem_ || !veh_mem_classes_.count(detectionClass(d))) return;
+        const std::string cls = detectionClass(d);
+        if (!veh_mem_ || !veh_mem_classes_.count(cls)) return;
         const auto& b = d.bbox;
+        const auto ci = veh_mem_cap_.find(cls);
+        const double cap = ci != veh_mem_cap_.end() ? ci->second : veh_mem_max_len_;
+        if (std::max(b.size.x, b.size.y) > cap) return;   // over-merged view
         const bool xl = b.size.x >= b.size.y;
         const double yaw = yawOf(b.center.orientation) + (xl ? 0.0 : M_PI_2);
-        tr.veh_hist.push_back({stamp, std::max(b.size.x, b.size.y), std::min(b.size.x, b.size.y), yaw});
+        tr.veh_hist.push_back({stamp, std::max(b.size.x, b.size.y), std::min(b.size.x, b.size.y), yaw, cap});
         while (static_cast<int>(tr.veh_hist.size()) > std::max(veh_mem_views_, 1)) tr.veh_hist.pop_front();
     }
     // remembered footprint: half long side, half short side, unit long axis; false when fewer than 2 views
@@ -4280,7 +4307,7 @@ private:
         auto q = [this](std::vector<double>& x) {
             const size_t k = std::min(x.size() - 1, static_cast<size_t>(std::floor(veh_mem_quantile_ * (x.size() - 1) + 0.5)));
             std::nth_element(x.begin(), x.begin() + k, x.end()); return x[k]; };
-        hl = 0.5 * std::min(q(L), veh_mem_max_len_);
+        hl = 0.5 * std::min({q(L), veh_mem_max_len_, tr.veh_hist.back()[4]});
         hw = 0.5 * std::min(q(W), 2.0 * hl);
         const Eigen::Vector3d v = tr.kf.vel();
         if (planarSpeed(v) >= dynamic_speed_thresh_) { const double n = std::hypot(v.x(), v.y()); ux = v.x() / n; uy = v.y() / n; }
