@@ -284,6 +284,7 @@
 #include <memory>
 #include <numeric>
 #include <set>
+#include <unordered_map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -519,6 +520,13 @@ struct Track {
     // class from the camera (on-time leaf), i.e. the views where the box is backed by the mask; and the duplicate streak
     std::deque<std::array<double, 5>> veh_hist;   // + the view's class length cap
     int dup_ticks = 0, dup_host = -1;
+    // track_still_memory: multi-view shape of a still object, 2D voxels of its LiDAR points in the odom frame
+    // (key -> number of ticks that hit the cell), its z span, the oriented rectangle of the cells seen at least twice
+    std::unordered_map<int64_t, int> smem;
+    int smem_views = 0, smem_release = 0;
+    double smem_block_until = 0.0;   // no memory is built before this stamp (2 s after a release: the object was moving)
+    bool smem_off = false, smem_rect_ok = false;
+    double smem_z0 = 0.0, smem_z1 = 0.0, smem_cx = 0.0, smem_cy = 0.0, smem_hl = 0.0, smem_hw = 0.0, smem_yaw = 0.0;
 };
 
 // A dynamic track that just died, kept for track_inherit_motion_age s (see the parameter's own comment).
@@ -1000,6 +1008,39 @@ public:
         veh_mem_max_len_ = declare_parameter<double>("track_vehicle_memory_max_len", 14.0);
         veh_mem_margin_ = declare_parameter<double>("track_vehicle_memory_margin", 0.3);
         veh_mem_dup_ticks_ = declare_parameter<int>("track_vehicle_memory_dup_ticks", 3);
+        // STILL-OBJECT SHAPE MEMORY (track_still_memory, default off; user request 15/12). A still object seen from a
+        // moving robot shows a different part in every scan (a parked truck: its near side, then its rear, ...): the
+        // detector gives a box of the part, sometimes two pieces, the centre wanders and the KF reads a speed.
+        // (1) MEMORY: while a confirmed track is still (KF speed under the dynamic bar, not published dynamic), every
+        //     matched tick adds its LiDAR points (odom frame, so the robot's motion is already removed) to a 2D voxel
+        //     grid of track_still_memory_voxel [m]. The object's shape is the oriented minimum-area rectangle of the
+        //     cells hit on >= 2 ticks (z span: union of the views). Never for a class in track_still_memory_exclude_classes
+        //     (a person is not rigid). A memory longer than track_still_memory_max_extent is structure or an over-merge:
+        //     it is dropped for good on that track.
+        // (2) ONE BOX: before association, a detection whose points lie for >= track_still_memory_absorb_frac on the
+        //     remembered surface (3x3 cells around each point, about 0.25 m) belongs to the remembered object: all such
+        //     pieces become ONE detection with the remembered rectangle (and their points). The box published, the KF
+        //     measurement and the association all use the whole shape, so a new view of the same still object is
+        //     neither a new track nor a fake velocity. A piece with a dynamic class other than the host's, or at the
+        //     predicted position (1 m) of a confirmed track moving differently from the host, is never taken.
+        // (3) PD -> D WITH A PARTIAL VIEW: a detection near the memory whose points do NOT lie on it is registered to
+        //     it (translation only, trimmed: the closest half of the points, so a part never seen before does not pull
+        //     the estimate). If the registered points then lie on the memory and the shift is >= track_still_memory_
+        //     release_shift, the same shape has moved: that is motion evidence even from a partial view, out of the
+        //     camera FOV included. After track_still_memory_release_ticks consecutive such ticks (and no piece on the
+        //     memory) the memory is released: the track continues on its own detections and the KF / state machine
+        //     decide D as for any track; a memory is built again once it is still.
+        still_mem_ = declare_parameter<bool>("track_still_memory", false);
+        still_mem_voxel_ = declare_parameter<double>("track_still_memory_voxel", 0.15);
+        still_mem_max_extent_ = declare_parameter<double>("track_still_memory_max_extent", 14.0);
+        still_mem_absorb_frac_ = declare_parameter<double>("track_still_memory_absorb_frac", 0.6);
+        still_mem_release_shift_ = declare_parameter<double>("track_still_memory_release_shift", 0.4);
+        still_mem_release_ticks_ = declare_parameter<int>("track_still_memory_release_ticks", 3);
+        still_mem_min_views_ = declare_parameter<int>("track_still_memory_min_views", 3);
+        {
+            const auto v = declare_parameter<std::vector<std::string>>("track_still_memory_exclude_classes", std::vector<std::string>{"person"});
+            still_mem_exclude_ = std::set<std::string>(v.begin(), v.end());
+        }
         // DISPLACEMENT-CONFIRMED SPEED (track_motion_consistency_window [s], < 0 = off). The KF speed of a static
         // object seen in part from a moving robot settles at a few tenths of m/s (its centre wanders), enough to pass
         // track_dynamic_speed_thresh; a mover's observed centre actually covers its speed x time. A tick counts as
@@ -2522,6 +2563,9 @@ private:
         if (veh_mem_)
             RCLCPP_INFO(get_logger(), "vehicle memory: %zu pieces merged into a remembered vehicle, %zu duplicate tracks retired, %zu pieces left to a track moving differently or of another class (total)",
                         veh_mem_merged_, veh_mem_retired_, veh_mem_claimed_);
+        if (still_mem_)
+            RCLCPP_INFO(get_logger(), "still memory: %zu boxes given the remembered shape, %zu extra pieces absorbed, %zu releases (shape moved, %zu moved ticks), %zu memories dropped (too long), %zu pieces left to a mover, %.2f ms total (total)",
+                        smem_reshaped_, smem_absorbed_, smem_released_, smem_moved_ticks_, smem_dropped_, smem_claimed_, smem_ms_);
         if (motion_group_ticks_ > 0) {
             RCLCPP_INFO(get_logger(), "motion-coherent groups: %.2f/tick, %.1f members each, %.3f ms/tick (last 50 ticks)",
                         group_count_ / 50.0, group_count_ ? static_cast<double>(group_members_) / group_count_ : 0.0, group_ms_ / 50.0);
@@ -2564,6 +2608,7 @@ private:
         }
         if (fragment_merge_margin_ >= 0.0) mergeFragments(msg, points_by_det, track_ids, predicted_pos);
         if (veh_mem_) mergeVehiclePieces(msg, points_by_det, track_ids, predicted_pos);
+        if (still_mem_) stillMemoryPre(msg, points_by_det, track_ids, predicted_pos);
 
         const size_t nt = track_ids.size(), nd = msg->detections.size();
         // static anchor: predicted positions of the confirmed tracks that move (published dynamic or of a dynamic class)
@@ -3258,6 +3303,7 @@ private:
             const bool point_vote_evidence = voteRatio >= point_vote_thresh_;  // a negative (abstain) ratio never clears this
             tr.prev_points = pit != points_by_det.end() ? pit->second : std::vector<Eigen::Vector3f>{};
             if (dbg_csv_ || point_shift_min_frac_ > 0.0) pointSurfaceShift(tr, pit != points_by_det.end() ? &pit->second : nullptr, stamp);
+            if (still_mem_) noteStillMemory(tr, d, pit != points_by_det.end() ? &pit->second : nullptr, stamp);
             const bool point_shift_evidence = point_shift_min_frac_ > 0.0 && tr.dbg_pm_frac >= point_shift_min_frac_;
             const bool point_shift_vetoed = point_shift_veto_ && point_shift_min_frac_ > 0.0 && tr.dbg_pm_frac >= 0.0 &&
                                             tr.dbg_pm_frac < point_shift_min_frac_;
@@ -4293,6 +4339,234 @@ private:
     int veh_mem_views_{20}, veh_mem_dup_ticks_{3};
     double veh_mem_quantile_{0.8}, veh_mem_max_len_{14.0}, veh_mem_margin_{0.3};
     size_t veh_mem_merged_ = 0, veh_mem_retired_ = 0, veh_mem_claimed_ = 0;
+    // track_still_memory (see the parameter's own comment)
+    bool still_mem_{false};
+    double still_mem_voxel_{0.15}, still_mem_max_extent_{14.0}, still_mem_absorb_frac_{0.6}, still_mem_release_shift_{0.4};
+    int still_mem_release_ticks_{3}, still_mem_min_views_{3};
+    std::set<std::string> still_mem_exclude_;
+    size_t smem_absorbed_ = 0, smem_reshaped_ = 0, smem_released_ = 0, smem_dropped_ = 0, smem_claimed_ = 0, smem_moved_ticks_ = 0;
+    double smem_ms_ = 0.0;
+    int64_t smemKey(double x, double y) const {
+        const int64_t ix = static_cast<int64_t>(std::floor(x / still_mem_voxel_)), iy = static_cast<int64_t>(std::floor(y / still_mem_voxel_));
+        return (ix << 32) ^ (iy & 0xffffffffLL);
+    }
+    bool smemUsable(const Track& tr) const {
+        return still_mem_ && !tr.smem_off && tr.smem_rect_ok && tr.smem_views >= still_mem_min_views_;
+    }
+    bool smemStill(const Track& tr) const {
+        return !tr.pub_dynamic && planarSpeed(tr.kf.vel()) < dynamic_speed_thresh_ && !still_mem_exclude_.count(tr.best_class);
+    }
+    // is (x, y) on the remembered surface: a cell within one voxel of it was hit
+    bool smemOn(const Track& tr, double x, double y) const {
+        const int64_t ix = static_cast<int64_t>(std::floor(x / still_mem_voxel_)), iy = static_cast<int64_t>(std::floor(y / still_mem_voxel_));
+        for (int64_t a = -1; a <= 1; ++a)
+            for (int64_t b = -1; b <= 1; ++b)
+                if (tr.smem.count(((ix + a) << 32) ^ ((iy + b) & 0xffffffffLL))) return true;
+        return false;
+    }
+    // nearest remembered cell centre within r cells of (x, y); false if none
+    bool smemNearest(const Track& tr, double x, double y, int r, double& nx, double& ny) const {
+        const int64_t ix = static_cast<int64_t>(std::floor(x / still_mem_voxel_)), iy = static_cast<int64_t>(std::floor(y / still_mem_voxel_));
+        double best = std::numeric_limits<double>::max();
+        for (int64_t a = -r; a <= r; ++a)
+            for (int64_t b = -r; b <= r; ++b) {
+                if (!tr.smem.count(((ix + a) << 32) ^ ((iy + b) & 0xffffffffLL))) continue;
+                const double cx = (ix + a + 0.5) * still_mem_voxel_, cy = (iy + b + 0.5) * still_mem_voxel_;
+                const double d = (cx - x) * (cx - x) + (cy - y) * (cy - y);
+                if (d < best) { best = d; nx = cx; ny = cy; }
+            }
+        return best < std::numeric_limits<double>::max();
+    }
+    // subsample to <= 200 points
+    static std::vector<Eigen::Vector3f> smemSub(const std::vector<Eigen::Vector3f>& pts) {
+        std::vector<Eigen::Vector3f> sub;
+        const size_t step = std::max<size_t>(1, pts.size() / 200);
+        for (size_t k = 0; k < pts.size(); k += step) sub.push_back(pts[k]);
+        return sub;
+    }
+    double smemOnFrac(const Track& tr, const std::vector<Eigen::Vector3f>& sub, double tx = 0.0, double ty = 0.0) const {
+        if (sub.empty()) return 0.0;
+        size_t n = 0;
+        for (const auto& q : sub) n += smemOn(tr, q.x() + tx, q.y() + ty);
+        return static_cast<double>(n) / sub.size();
+    }
+    // trimmed translation-only registration of the points to the memory (3 iterations, search 5 cells)
+    Eigen::Vector2d smemRegister(const Track& tr, const std::vector<Eigen::Vector3f>& sub) const {
+        Eigen::Vector2d t(0.0, 0.0);
+        for (int it = 0; it < 3; ++it) {
+            std::vector<std::pair<double, Eigen::Vector2d>> r;
+            for (const auto& q : sub) {
+                double nx, ny;
+                if (smemNearest(tr, q.x() + t.x(), q.y() + t.y(), 5, nx, ny)) {
+                    const Eigen::Vector2d v(nx - q.x() - t.x(), ny - q.y() - t.y());
+                    r.push_back({v.squaredNorm(), v});
+                }
+            }
+            if (r.size() < 5) break;
+            std::sort(r.begin(), r.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            Eigen::Vector2d m(0.0, 0.0);
+            const size_t h = std::max<size_t>(1, r.size() / 2);
+            for (size_t k = 0; k < h; ++k) m += r[k].second;
+            t += m / static_cast<double>(h);
+        }
+        return t;
+    }
+    // oriented minimum-area rectangle of the cells hit >= 2 times (5 degree steps)
+    void smemRect(Track& tr) {
+        std::vector<Eigen::Vector2d> c;
+        for (const auto& [k, n] : tr.smem) {
+            if (n < 2) continue;
+            const int64_t ix = k >> 32; const int64_t iy = static_cast<int32_t>(k & 0xffffffffLL);
+            c.emplace_back((ix + 0.5) * still_mem_voxel_, (iy + 0.5) * still_mem_voxel_);
+        }
+        tr.smem_rect_ok = false;
+        if (c.size() < 3) return;
+        double best = std::numeric_limits<double>::max();
+        for (int deg = 0; deg < 90; deg += 5) {
+            const double a = deg * M_PI / 180.0, ca = std::cos(a), sa = std::sin(a);
+            double u0 = 1e18, u1 = -1e18, v0 = 1e18, v1 = -1e18;
+            for (const auto& p : c) {
+                const double u = ca * p.x() + sa * p.y(), v = -sa * p.x() + ca * p.y();
+                u0 = std::min(u0, u); u1 = std::max(u1, u); v0 = std::min(v0, v); v1 = std::max(v1, v);
+            }
+            const double area = (u1 - u0 + still_mem_voxel_) * (v1 - v0 + still_mem_voxel_);
+            if (area < best) {
+                best = area;
+                const double um = 0.5 * (u0 + u1), vm = 0.5 * (v0 + v1);
+                tr.smem_cx = ca * um - sa * vm; tr.smem_cy = sa * um + ca * vm;
+                tr.smem_hl = 0.5 * (u1 - u0 + still_mem_voxel_); tr.smem_hw = 0.5 * (v1 - v0 + still_mem_voxel_); tr.smem_yaw = a;
+            }
+        }
+        tr.smem_rect_ok = true;
+        if (2.0 * std::max(tr.smem_hl, tr.smem_hw) > still_mem_max_extent_) {   // structure / over-merge: never again on this track
+            tr.smem.clear(); tr.smem_off = true; tr.smem_rect_ok = false; ++smem_dropped_;
+        }
+    }
+    // (1) add the matched detection's points to the memory of a still track
+    void noteStillMemory(Track& tr, const vision_msgs::msg::Detection3D& d, const std::vector<Eigen::Vector3f>* pts, double stamp) {
+        if (!still_mem_ || tr.smem_off || !tr.confirmed) return;
+        if (!smemStill(tr)) return;
+        if (stamp < tr.smem_block_until) return;
+        if (!pts || pts->empty()) return;
+        if (std::max(d.bbox.size.x, d.bbox.size.y) > still_mem_max_extent_) return;
+        std::set<int64_t> seen;
+        for (const auto& q : *pts) seen.insert(smemKey(q.x(), q.y()));
+        for (int64_t k : seen) ++tr.smem[k];
+        const double z0 = d.bbox.center.position.z - 0.5 * d.bbox.size.z, z1 = d.bbox.center.position.z + 0.5 * d.bbox.size.z;
+        if (tr.smem_views == 0) { tr.smem_z0 = z0; tr.smem_z1 = z1; }
+        else { tr.smem_z0 = std::min(tr.smem_z0, z0); tr.smem_z1 = std::max(tr.smem_z1, z1); }
+        ++tr.smem_views;
+        smemRect(tr);
+    }
+    // (2)+(3) before association: pieces on a remembered still shape become one detection with the whole shape;
+    // a displaced copy of the shape is motion evidence and, repeated, releases the memory
+    void stillMemoryPre(vision_msgs::msg::Detection3DArray::ConstSharedPtr& msg,
+                        std::map<size_t, std::vector<Eigen::Vector3f>>& points_by_det,
+                        const std::vector<int>& track_ids, const std::vector<Eigen::Vector3d>& predicted_pos) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const size_t nd = msg->detections.size();
+        std::vector<size_t> hosts;
+        for (size_t ti = 0; ti < track_ids.size(); ++ti) {
+            const Track& tr = tracks_.at(track_ids[ti]);
+            if (tr.confirmed && !tr.retired && smemUsable(tr) && smemStill(tr)) hosts.push_back(ti);
+        }
+        if (hosts.empty()) return;
+        std::sort(hosts.begin(), hosts.end(), [&](size_t a, size_t b) {
+            return tracks_.at(track_ids[a]).smem.size() > tracks_.at(track_ids[b]).smem.size(); });
+        std::vector<size_t> movers;
+        for (size_t ti = 0; ti < track_ids.size(); ++ti) {
+            const Track& t = tracks_.at(track_ids[ti]);
+            if (t.confirmed && !t.retired && (t.pub_dynamic || planarSpeed(t.kf.vel()) >= dynamic_speed_thresh_)) movers.push_back(ti);
+        }
+        std::vector<int> owner(nd, -1);
+        std::map<size_t, std::vector<Eigen::Vector3f>> subs;
+        for (const auto& [di, v] : points_by_det) subs[di] = smemSub(v);
+        for (size_t hi : hosts) {
+            Track& tr = tracks_.at(track_ids[hi]);
+            bool moved = false, on = false;
+            for (size_t di = 0; di < nd; ++di) {
+                if (owner[di] >= 0) continue;
+                const auto sit = subs.find(di);
+                if (sit == subs.end() || sit->second.size() < 5) continue;
+                const auto& d = msg->detections[di];
+                // only detections around the remembered rectangle (1 m margin)
+                const double dx = d.bbox.center.position.x - tr.smem_cx, dy = d.bbox.center.position.y - tr.smem_cy;
+                const double cu = std::cos(tr.smem_yaw), su = std::sin(tr.smem_yaw);
+                if (std::abs(dx * cu + dy * su) > tr.smem_hl + 1.0 || std::abs(-dx * su + dy * cu) > tr.smem_hw + 1.0) continue;
+                const std::string cls = detectionClass(d);
+                if (isDynamicClass(cls) && cls != tr.best_class) continue;
+                const double f = smemOnFrac(tr, sit->second);
+                if (f >= still_mem_absorb_frac_) {
+                    bool claimed = false;
+                    for (size_t mi : movers) {
+                        if (mi == hi) continue;
+                        if (std::hypot(predicted_pos[mi].x() - d.bbox.center.position.x, predicted_pos[mi].y() - d.bbox.center.position.y) <= 1.0) { claimed = true; break; }
+                    }
+                    if (claimed) { ++smem_claimed_; continue; }
+                    owner[di] = static_cast<int>(hi); on = true;
+                    continue;
+                }
+                // not on the memory: the same shape displaced?
+                const Eigen::Vector2d t = smemRegister(tr, sit->second);
+                if (t.norm() >= still_mem_release_shift_ && smemOnFrac(tr, sit->second, t.x(), t.y()) >= still_mem_absorb_frac_) moved = true;
+            }
+            if (moved && !on) {
+                ++smem_moved_ticks_;
+                if (++tr.smem_release >= still_mem_release_ticks_) {
+                    tr.smem.clear(); tr.smem_views = 0; tr.smem_rect_ok = false; tr.smem_release = 0; ++smem_released_;
+                    tr.smem_block_until = stampSec(msg->header.stamp) + 2.0;
+                    if (debug_lifecycle_) RCLCPP_INFO(get_logger(), "[lifecycle] still memory of #%d released: the shape moved", tr.id);
+                }
+            } else {
+                tr.smem_release = 0;
+            }
+        }
+        // rebuild: one detection per host with the remembered rectangle, the pooled points and the union z span
+        bool any = false;
+        for (int o : owner) any |= o >= 0;
+        if (!any) { smem_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); return; }
+        auto out = std::make_shared<vision_msgs::msg::Detection3DArray>();
+        out->header = msg->header;
+        std::map<size_t, std::vector<Eigen::Vector3f>> pts;
+        std::map<int, size_t> merged;
+        std::map<int, std::array<double, 2>> zs;
+        for (size_t di = 0; di < nd; ++di) {
+            const auto& d = msg->detections[di];
+            const auto pit = points_by_det.find(di);
+            if (owner[di] < 0) {
+                const size_t k = out->detections.size(); out->detections.push_back(d);
+                if (pit != points_by_det.end()) pts[k] = pit->second;
+                continue;
+            }
+            const double z0 = d.bbox.center.position.z - 0.5 * d.bbox.size.z, z1 = d.bbox.center.position.z + 0.5 * d.bbox.size.z;
+            auto mit = merged.find(owner[di]);
+            if (mit == merged.end()) {
+                const size_t k = out->detections.size(); out->detections.push_back(d);
+                merged[owner[di]] = k; zs[owner[di]] = {z0, z1};
+                if (pit != points_by_det.end()) pts[k] = pit->second;
+                ++smem_reshaped_;
+            } else {
+                auto& m = out->detections[mit->second];
+                if (m.results.empty() && !d.results.empty()) m.results = d.results;
+                auto& z = zs[owner[di]]; z[0] = std::min(z[0], z0); z[1] = std::max(z[1], z1);
+                if (pit != points_by_det.end()) { auto& v = pts[mit->second]; v.insert(v.end(), pit->second.begin(), pit->second.end()); }
+                ++smem_absorbed_;
+            }
+        }
+        for (const auto& [hi, k] : merged) {
+            const Track& tr = tracks_.at(track_ids[static_cast<size_t>(hi)]);
+            auto& b = out->detections[k].bbox;
+            const auto& z = zs[hi];
+            b.center.position.x = tr.smem_cx; b.center.position.y = tr.smem_cy;
+            b.center.position.z = 0.5 * (z[0] + z[1]); b.size.z = z[1] - z[0];
+            b.size.x = 2.0 * tr.smem_hl; b.size.y = 2.0 * tr.smem_hw;
+            b.center.orientation.x = 0.0; b.center.orientation.y = 0.0;
+            b.center.orientation.z = std::sin(0.5 * tr.smem_yaw); b.center.orientation.w = std::cos(0.5 * tr.smem_yaw);
+        }
+        msg = out;
+        points_by_det.swap(pts);
+        smem_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
     // track_vehicle_memory: record a mask-backed vehicle view of the matched detection
     void noteVehicle(Track& tr, const vision_msgs::msg::Detection3D& d, double stamp) const {
         const std::string cls = detectionClass(d);
