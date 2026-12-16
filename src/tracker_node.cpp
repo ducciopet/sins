@@ -1037,6 +1037,11 @@ public:
         still_mem_release_shift_ = declare_parameter<double>("track_still_memory_release_shift", 0.4);
         still_mem_release_ticks_ = declare_parameter<int>("track_still_memory_release_ticks", 3);
         still_mem_min_views_ = declare_parameter<int>("track_still_memory_min_views", 3);
+        // [m] 0 = off. 16/12 (SM/SM2: seq 0 rack of parked bikes fragmented, 10_w3 truck and 10_w4 cars helped): the memory is
+        // USED (one box, absorption, release) only once its shape is at least this long. An object smaller than this is seen
+        // whole in one scan, so several views add nothing; and its neighbours of the same kind (racked bikes) are the same
+        // shape a little displaced, which a memory confuses with pieces or with motion
+        still_mem_min_extent_ = declare_parameter<double>("track_still_memory_min_extent", 0.0);
         {
             const auto v = declare_parameter<std::vector<std::string>>("track_still_memory_exclude_classes", std::vector<std::string>{"person"});
             still_mem_exclude_ = std::set<std::string>(v.begin(), v.end());
@@ -4343,6 +4348,7 @@ private:
     bool still_mem_{false};
     double still_mem_voxel_{0.15}, still_mem_max_extent_{14.0}, still_mem_absorb_frac_{0.6}, still_mem_release_shift_{0.4};
     int still_mem_release_ticks_{3}, still_mem_min_views_{3};
+    double still_mem_min_extent_{0.0};
     std::set<std::string> still_mem_exclude_;
     size_t smem_absorbed_ = 0, smem_reshaped_ = 0, smem_released_ = 0, smem_dropped_ = 0, smem_claimed_ = 0, smem_moved_ticks_ = 0;
     double smem_ms_ = 0.0;
@@ -4351,7 +4357,8 @@ private:
         return (ix << 32) ^ (iy & 0xffffffffLL);
     }
     bool smemUsable(const Track& tr) const {
-        return still_mem_ && !tr.smem_off && tr.smem_rect_ok && tr.smem_views >= still_mem_min_views_;
+        return still_mem_ && !tr.smem_off && tr.smem_rect_ok && tr.smem_views >= still_mem_min_views_ &&
+               2.0 * std::max(tr.smem_hl, tr.smem_hw) >= still_mem_min_extent_;
     }
     bool smemStill(const Track& tr) const {
         return !tr.pub_dynamic && planarSpeed(tr.kf.vel()) < dynamic_speed_thresh_ && !still_mem_exclude_.count(tr.best_class);
