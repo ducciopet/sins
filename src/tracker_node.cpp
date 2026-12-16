@@ -4361,7 +4361,7 @@ private:
         const int64_t ix = static_cast<int64_t>(std::floor(x / still_mem_voxel_)), iy = static_cast<int64_t>(std::floor(y / still_mem_voxel_));
         for (int64_t a = -1; a <= 1; ++a)
             for (int64_t b = -1; b <= 1; ++b)
-                if (tr.smem.count(((ix + a) << 32) ^ ((iy + b) & 0xffffffffLL))) return true;
+                { const auto it = tr.smem.find(((ix + a) << 32) ^ ((iy + b) & 0xffffffffLL)); if (it != tr.smem.end() && it->second >= 2) return true; }
         return false;
     }
     // nearest remembered cell centre within r cells of (x, y); false if none
@@ -4370,7 +4370,7 @@ private:
         double best = std::numeric_limits<double>::max();
         for (int64_t a = -r; a <= r; ++a)
             for (int64_t b = -r; b <= r; ++b) {
-                if (!tr.smem.count(((ix + a) << 32) ^ ((iy + b) & 0xffffffffLL))) continue;
+                { const auto it = tr.smem.find(((ix + a) << 32) ^ ((iy + b) & 0xffffffffLL)); if (it == tr.smem.end() || it->second < 2) continue; }
                 const double cx = (ix + a + 0.5) * still_mem_voxel_, cy = (iy + b + 0.5) * still_mem_voxel_;
                 const double d = (cx - x) * (cx - x) + (cy - y) * (cy - y);
                 if (d < best) { best = d; nx = cx; ny = cy; }
@@ -4496,8 +4496,20 @@ private:
                 const std::string cls = detectionClass(d);
                 if (isDynamicClass(cls) && cls != tr.best_class) continue;
                 const double f = smemOnFrac(tr, sit->second);
-                if (f >= still_mem_absorb_frac_) {
+                const bool in_rect = std::abs(dx * cu + dy * su) <= tr.smem_hl + 0.3 && std::abs(-dx * su + dy * cu) <= tr.smem_hw + 0.3;
+                if (f >= still_mem_absorb_frac_ && in_rect) {
                     bool claimed = false;
+                    // 16/12 (SM pdprev seq 0 veto: a parked bike next to another lost its own track): a detection at the
+                    // predicted position (0.7 m) of another established track (confirmed, seen on the previous tick) whose
+                    // centre lies outside this shape is that object's own view, not a piece of this one
+                    for (size_t oi = 0; oi < track_ids.size() && !claimed; ++oi) {
+                        if (oi == hi) continue;
+                        const Track& o = tracks_.at(track_ids[oi]);
+                        if (!o.confirmed || o.retired || !o.matched_last_tick) continue;
+                        const double ox = predicted_pos[oi].x() - tr.smem_cx, oy = predicted_pos[oi].y() - tr.smem_cy;
+                        if (std::abs(ox * cu + oy * su) <= tr.smem_hl && std::abs(-ox * su + oy * cu) <= tr.smem_hw) continue;
+                        if (std::hypot(predicted_pos[oi].x() - d.bbox.center.position.x, predicted_pos[oi].y() - d.bbox.center.position.y) <= 0.7) claimed = true;
+                    }
                     for (size_t mi : movers) {
                         if (mi == hi) continue;
                         if (std::hypot(predicted_pos[mi].x() - d.bbox.center.position.x, predicted_pos[mi].y() - d.bbox.center.position.y) <= 1.0) { claimed = true; break; }
