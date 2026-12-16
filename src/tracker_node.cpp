@@ -1042,6 +1042,13 @@ public:
         // whole in one scan, so several views add nothing; and its neighbours of the same kind (racked bikes) are the same
         // shape a little displaced, which a memory confuses with pieces or with motion
         still_mem_min_extent_ = declare_parameter<double>("track_still_memory_min_extent", 0.0);
+        // ...and a classified track whose shape is longer than its class can be (same table as the detector's cut gate) is an
+        // over-merge of several objects (a rack of bikes), not used
+        {
+            const auto c = declare_parameter<std::vector<std::string>>("track_still_memory_class_max_len_classes", std::vector<std::string>{"person", "bicycle", "motorbike", "car", "truck", "bus"});
+            const auto l = declare_parameter<std::vector<double>>("track_still_memory_class_max_len", std::vector<double>{1.0, 2.0, 2.5, 5.5, 12.0, 14.0});
+            for (size_t i = 0; i < c.size() && i < l.size(); ++i) still_mem_cap_[c[i]] = l[i];
+        }
         {
             const auto v = declare_parameter<std::vector<std::string>>("track_still_memory_exclude_classes", std::vector<std::string>{"person"});
             still_mem_exclude_ = std::set<std::string>(v.begin(), v.end());
@@ -4349,6 +4356,7 @@ private:
     double still_mem_voxel_{0.15}, still_mem_max_extent_{14.0}, still_mem_absorb_frac_{0.6}, still_mem_release_shift_{0.4};
     int still_mem_release_ticks_{3}, still_mem_min_views_{3};
     double still_mem_min_extent_{0.0};
+    std::map<std::string, double> still_mem_cap_;
     std::set<std::string> still_mem_exclude_;
     size_t smem_absorbed_ = 0, smem_reshaped_ = 0, smem_released_ = 0, smem_dropped_ = 0, smem_claimed_ = 0, smem_moved_ticks_ = 0;
     double smem_ms_ = 0.0;
@@ -4358,7 +4366,9 @@ private:
     }
     bool smemUsable(const Track& tr) const {
         return still_mem_ && !tr.smem_off && tr.smem_rect_ok && tr.smem_views >= still_mem_min_views_ &&
-               2.0 * std::max(tr.smem_hl, tr.smem_hw) >= still_mem_min_extent_;
+               2.0 * std::max(tr.smem_hl, tr.smem_hw) >= still_mem_min_extent_ &&
+               (still_mem_min_extent_ <= 0.0 || !still_mem_cap_.count(tr.best_class) ||
+                2.0 * std::max(tr.smem_hl, tr.smem_hw) <= still_mem_cap_.at(tr.best_class) + 0.3);
     }
     bool smemStill(const Track& tr) const {
         return !tr.pub_dynamic && planarSpeed(tr.kf.vel()) < dynamic_speed_thresh_ && !still_mem_exclude_.count(tr.best_class);
