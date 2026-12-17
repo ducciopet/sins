@@ -330,6 +330,24 @@ public:
         // and no other leaf holds >= camera_min_points of any part. Several instances (a crowd, a person beside a car) or none keep
         // the split. Class-agnostic: the mask decides, no class or size threshold.
         split_masked_ = declare_parameter<bool>("split_masked", false);
+        // RACK SPLIT (rack_split_min_width, <= 0 = off; 17/12, LOQ diagnosis of 16_w1): parked bicycles side by side in a rack
+        // (centres 0.34-0.55 m apart) form ONE LiDAR cluster, and YOLO gives about one box per five rack bikes (they overlap in
+        // the image), so no mask can split them; the tracker then holds one track short and the neighbour's box swallows a bike.
+        // Physical prior: one bicycle is narrow (~0.6 m across). A final object of a class in rack_split_classes (this tick's
+        // YOLO class) wider than rack_split_min_width is cut across its width (the PCA axis across the long side) at the
+        // emptiest bin (rack_split_bin) of its point profile when that bin holds at most rack_split_valley_ratio x the mean
+        // per-bin count of the thinner side, both sides are at least rack_split_min_part wide and hold rack_split_min_points;
+        // the parts are cut again while still wider than rack_split_min_width. Every part must still be a plausible box, or
+        // the object stays whole. The largest part keeps the YOLO track id; all keep the class.
+        rack_split_min_width_ = declare_parameter<double>("rack_split_min_width", 0.0);
+        rack_split_bin_ = declare_parameter<double>("rack_split_bin", 0.05);
+        rack_split_valley_ratio_ = declare_parameter<double>("rack_split_valley_ratio", 0.35);
+        rack_split_min_part_ = declare_parameter<double>("rack_split_min_part", 0.25);
+        rack_split_min_points_ = declare_parameter<int>("rack_split_min_points", 15);
+        {
+            const auto v = declare_parameter<std::vector<std::string>>("rack_split_classes", std::vector<std::string>{"bicycle", "motorbike"});
+            rack_split_classes_ = std::set<std::string>(v.begin(), v.end());
+        }
         // OBJECT-SCALE FRAGMENT MERGE (fragment_merge_gap_ratio, < 0 = off): a second grouping of the final objects, at
         // the scale of the pieces themselves instead of DBSCAN's fixed eps. Two pieces join when ALL agree: (1) their
         // horizontal point-to-point gap is at most this ratio x the shorter piece's length (and fragment_merge_max_gap),
@@ -895,6 +913,10 @@ private:
     std::string tracks_topic_;
     bool yolo_refine_merge_fragments_{false};
     bool split_masked_{false};
+    double rack_split_min_width_{0.0}, rack_split_bin_{0.05}, rack_split_valley_ratio_{0.35}, rack_split_min_part_{0.25};
+    int rack_split_min_points_{15};
+    std::set<std::string> rack_split_classes_;
+    size_t rack_split_objects_ = 0, rack_split_parts_ = 0, rack_split_seen_ = 0;
     size_t splits_undone_ = 0, splits_seen_ = 0, split_masked_log_ = 0;
     double yolo_refine_merge_min_inside_{0.5};
     double fragment_merge_gap_ratio_{-1.0}, fragment_merge_max_gap_{1.0}, fragment_merge_min_z_overlap_{0.5}, fragment_merge_width_margin_{0.3};
@@ -1041,6 +1063,90 @@ private:
             else s += "Y" + std::string(1, static_cast<char>(std::toupper(camera_names_[k - camera_names_.size() - 1][0])));
         }
         return s;
+    }
+
+    // rack_split: one cut across the width of p (see the parameter's comment); false = no acceptable cut
+    bool rackCut(const std::vector<Eigen::Vector3f>& p, std::vector<Eigen::Vector3f>& left, std::vector<Eigen::Vector3f>& right) const {
+        if (static_cast<int>(p.size()) < 2 * rack_split_min_points_) return false;
+        std::vector<int> idx(p.size());
+        std::iota(idx.begin(), idx.end(), 0);
+        Eigen::Vector3d c = Eigen::Vector3d::Zero();
+        for (const auto& q : p) c += q.cast<double>();
+        c /= static_cast<double>(p.size());
+        const Obb b = sins::computeObb(p, idx, true, localUp(floor_planes_, c));
+        const Eigen::Matrix3d R = b.rotation.toRotationMatrix();
+        const bool x_narrow = b.size.x() < b.size.y();
+        const double W = x_narrow ? b.size.x() : b.size.y();
+        if (W < rack_split_min_width_) return false;
+        const Eigen::Vector3d u = x_narrow ? R.col(0) : R.col(1);
+        const int nb = std::max(1, static_cast<int>(std::ceil(W / rack_split_bin_)));
+        std::vector<int> h(nb, 0);
+        std::vector<double> s(p.size());
+        for (size_t i = 0; i < p.size(); ++i) {
+            s[i] = (p[i].cast<double>() - b.center).dot(u) + 0.5 * W;
+            ++h[std::clamp(static_cast<int>(s[i] / rack_split_bin_), 0, nb - 1)];
+        }
+        std::vector<int> cum(nb + 1, 0);
+        for (int k = 0; k < nb; ++k) cum[k + 1] = cum[k] + h[k];
+        const int kmin = static_cast<int>(std::ceil(rack_split_min_part_ / rack_split_bin_));
+        double best = rack_split_valley_ratio_; int bk = -1;
+        for (int k = kmin; k < nb - kmin; ++k) {
+            const int nl = cum[k], nr = cum[nb] - cum[k + 1];
+            if (nl < rack_split_min_points_ || nr < rack_split_min_points_) continue;
+            const double side = std::min(static_cast<double>(nl) / k, static_cast<double>(nr) / (nb - k - 1));
+            const double r = h[k] / std::max(side, 1e-9);
+            if (r <= best) { best = r; bk = k; }
+        }
+        if (bk < 0) return false;
+        const double cut = (bk + 0.5) * rack_split_bin_;
+        left.clear(); right.clear();
+        for (size_t i = 0; i < p.size(); ++i) (s[i] < cut ? left : right).push_back(p[i]);
+        return true;
+    }
+
+    // rack_split (see the parameter's comment)
+    void splitRacks(std::vector<Fused>& fused) {
+        std::vector<Fused> extra;
+        for (auto& f : fused) {
+            if (!f.yolo_refined || !rack_split_classes_.count(f.yolo_class)) continue;
+            ++rack_split_seen_;
+            std::vector<std::vector<Eigen::Vector3f>> todo{f.pts}, done;
+            while (!todo.empty() && done.size() + todo.size() <= 8) {
+                auto p = std::move(todo.back()); todo.pop_back();
+                std::vector<Eigen::Vector3f> l, r;
+                if (rackCut(p, l, r)) { todo.push_back(std::move(l)); todo.push_back(std::move(r)); }
+                else done.push_back(std::move(p));
+            }
+            for (auto& p : todo) done.push_back(std::move(p));
+            if (done.size() < 2) continue;
+            std::vector<Obb> boxes;
+            bool ok = true;
+            for (const auto& p : done) {
+                std::vector<int> idx(p.size());
+                std::iota(idx.begin(), idx.end(), 0);
+                Eigen::Vector3d c = Eigen::Vector3d::Zero();
+                for (const auto& q : p) c += q.cast<double>();
+                c /= static_cast<double>(p.size());
+                boxes.push_back(sins::computeObb(p, idx, true, localUp(floor_planes_, c)));
+                if (!boxOk(boxes.back(), p)) { ok = false; break; }
+            }
+            if (!ok) continue;
+            size_t big = 0;
+            for (size_t j = 1; j < done.size(); ++j) if (done[j].size() > done[big].size()) big = j;
+            for (size_t j = 0; j < done.size(); ++j) {
+                if (j == big) continue;
+                Fused g;
+                g.box = boxes[j]; g.pts = std::move(done[j]); g.mask = f.mask; g.yolo_refined = true;
+                g.yolo_class = f.yolo_class; g.yolo_track_id = -1;
+                extra.push_back(std::move(g));
+            }
+            f.box = boxes[big]; f.pts = std::move(done[big]);
+            ++rack_split_objects_; rack_split_parts_ += done.size();
+        }
+        for (auto& g : extra) fused.push_back(std::move(g));
+        if (rack_split_seen_ > 0 && rack_split_seen_ % 500 == 0)
+            RCLCPP_INFO(get_logger(), "rack split: %zu of %zu %s objects cut into %zu parts", rack_split_objects_, rack_split_seen_,
+                        "rack-class", rack_split_parts_);
     }
 
     // see fragment_merge_gap_ratio's own comment
@@ -2008,6 +2114,7 @@ private:
 
         fused.erase(std::remove_if(fused.begin(), fused.end(), [](const Fused& f) { return f.absorbed; }), fused.end());
         if (fragment_merge_gap_ratio_ > 0.0) mergeAtObjectScale(fused);
+        if (rack_split_min_width_ > 0.0 && yaw_only_) splitRacks(fused);
 
         // ---- publish ----
         vision_msgs::msg::Detection3DArray arr;
