@@ -1144,7 +1144,7 @@ private:
             ++rack_split_objects_; rack_split_parts_ += done.size();
         }
         for (auto& g : extra) fused.push_back(std::move(g));
-        if (rack_split_seen_ > 0 && rack_split_seen_ % 500 == 0)
+        if (rack_split_seen_ > 0 && rack_split_seen_ % 100 == 0)
             RCLCPP_INFO(get_logger(), "rack split: %zu of %zu %s objects cut into %zu parts", rack_split_objects_, rack_split_seen_,
                         "rack-class", rack_split_parts_);
     }
