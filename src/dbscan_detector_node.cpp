@@ -330,6 +330,30 @@ public:
         // and no other leaf holds >= camera_min_points of any part. Several instances (a crowd, a person beside a car) or none keep
         // the split. Class-agnostic: the mask decides, no class or size threshold.
         split_masked_ = declare_parameter<bool>("split_masked", false);
+        // PAIR SPLIT (pair_split_min_length, <= 0 = off; 19/12, jo_sim lab_queue s.105-106): two pedestrians walking side by
+        // side 0.5-0.9 m apart out of the camera FOV become ONE LiDAR cluster (G0 rep 1: fused boxes holding >= 2 GT
+        // pedestrians are 1.28 m long at the median, 94% >= 1.05 m; boxes of a single walker 0.63 m, 2.6% >= 1.05 m), the
+        // tracker then holds one track and the second walker is a miss for as long as they walk together. Physical prior:
+        // one person is at most ~0.9 m along any horizontal axis. A final object that is not classified as something else
+        // (no YOLO class, or a class in pair_split_classes), as tall as a person (pair_split_min_height..max_height) and
+        // pair_split_min_length..max_length long is cut ACROSS ITS LONG AXIS at the emptiest bin (pair_split_bin) of its
+        // point profile along that axis, when that bin holds at most pair_split_valley_ratio x the mean per-bin count of the
+        // thinner side and both sides are at least pair_split_min_part long and hold pair_split_min_points. One cut only.
+        // Both parts must be plausible boxes no longer than pair_split_max_part, or the object stays whole. The larger part
+        // keeps the YOLO track id; both keep the class.
+        pair_split_min_length_ = declare_parameter<double>("pair_split_min_length", 0.0);
+        pair_split_max_length_ = declare_parameter<double>("pair_split_max_length", 1.6);
+        pair_split_min_height_ = declare_parameter<double>("pair_split_min_height", 1.0);
+        pair_split_max_height_ = declare_parameter<double>("pair_split_max_height", 2.2);
+        pair_split_bin_ = declare_parameter<double>("pair_split_bin", 0.05);
+        pair_split_valley_ratio_ = declare_parameter<double>("pair_split_valley_ratio", 0.35);
+        pair_split_min_part_ = declare_parameter<double>("pair_split_min_part", 0.3);
+        pair_split_max_part_ = declare_parameter<double>("pair_split_max_part", 1.0);
+        pair_split_min_points_ = declare_parameter<int>("pair_split_min_points", 15);
+        {
+            const auto v = declare_parameter<std::vector<std::string>>("pair_split_classes", std::vector<std::string>{"person"});
+            pair_split_classes_ = std::set<std::string>(v.begin(), v.end());
+        }
         // OBJECT-SCALE FRAGMENT MERGE (fragment_merge_gap_ratio, < 0 = off): a second grouping of the final objects, at
         // the scale of the pieces themselves instead of DBSCAN's fixed eps. Two pieces join when ALL agree: (1) their
         // horizontal point-to-point gap is at most this ratio x the shorter piece's length (and fragment_merge_max_gap),
@@ -895,6 +919,11 @@ private:
     std::string tracks_topic_;
     bool yolo_refine_merge_fragments_{false};
     bool split_masked_{false};
+    double pair_split_min_length_{0.0}, pair_split_max_length_{1.6}, pair_split_min_height_{1.0}, pair_split_max_height_{2.2};
+    double pair_split_bin_{0.05}, pair_split_valley_ratio_{0.35}, pair_split_min_part_{0.3}, pair_split_max_part_{1.0};
+    int pair_split_min_points_{15};
+    std::set<std::string> pair_split_classes_;
+    size_t pair_split_seen_ = 0, pair_split_cut_ = 0, pair_split_candidates_ = 0;
     size_t splits_undone_ = 0, splits_seen_ = 0, split_masked_log_ = 0;
     double yolo_refine_merge_min_inside_{0.5};
     double fragment_merge_gap_ratio_{-1.0}, fragment_merge_max_gap_{1.0}, fragment_merge_min_z_overlap_{0.5}, fragment_merge_width_margin_{0.3};
@@ -1041,6 +1070,66 @@ private:
             else s += "Y" + std::string(1, static_cast<char>(std::toupper(camera_names_[k - camera_names_.size() - 1][0])));
         }
         return s;
+    }
+
+    // pair_split (see the parameter's comment)
+    void splitPairs(std::vector<Fused>& fused) {
+        std::vector<Fused> extra;
+        for (auto& f : fused) {
+            ++pair_split_seen_;
+            if (!f.yolo_class.empty() && !pair_split_classes_.count(f.yolo_class)) continue;
+            const double L = std::max(f.box.size.x(), f.box.size.y());
+            if (L < pair_split_min_length_ || L > pair_split_max_length_) continue;
+            if (f.box.size.z() < pair_split_min_height_ || f.box.size.z() > pair_split_max_height_) continue;
+            if (static_cast<int>(f.pts.size()) < 2 * pair_split_min_points_) continue;
+            ++pair_split_candidates_;
+            const Eigen::Matrix3d R = f.box.rotation.toRotationMatrix();
+            const Eigen::Vector3d u = f.box.size.x() >= f.box.size.y() ? R.col(0) : R.col(1);
+            const int nb = std::max(1, static_cast<int>(std::ceil(L / pair_split_bin_)));
+            std::vector<int> h(nb, 0);
+            std::vector<double> sv(f.pts.size());
+            for (size_t i = 0; i < f.pts.size(); ++i) {
+                sv[i] = (f.pts[i].cast<double>() - f.box.center).dot(u) + 0.5 * L;
+                ++h[std::clamp(static_cast<int>(sv[i] / pair_split_bin_), 0, nb - 1)];
+            }
+            std::vector<int> cum(nb + 1, 0);
+            for (int k = 0; k < nb; ++k) cum[k + 1] = cum[k] + h[k];
+            const int kmin = static_cast<int>(std::ceil(pair_split_min_part_ / pair_split_bin_));
+            double best = pair_split_valley_ratio_; int bk = -1;
+            for (int k = kmin; k < nb - kmin; ++k) {
+                const int nl = cum[k], nr = cum[nb] - cum[k + 1];
+                if (nl < pair_split_min_points_ || nr < pair_split_min_points_) continue;
+                const double side = std::min(static_cast<double>(nl) / k, static_cast<double>(nr) / (nb - k - 1));
+                const double r = h[k] / std::max(side, 1e-9);
+                if (r <= best) { best = r; bk = k; }
+            }
+            if (bk < 0) continue;
+            const double cut = (bk + 0.5) * pair_split_bin_;
+            std::vector<Eigen::Vector3f> a, b;
+            for (size_t i = 0; i < f.pts.size(); ++i) (sv[i] < cut ? a : b).push_back(f.pts[i]);
+            if (static_cast<int>(a.size()) < pair_split_min_points_ || static_cast<int>(b.size()) < pair_split_min_points_) continue;
+            auto fit = [&](const std::vector<Eigen::Vector3f>& p) {
+                std::vector<int> idx(p.size());
+                std::iota(idx.begin(), idx.end(), 0);
+                Eigen::Vector3d c = Eigen::Vector3d::Zero();
+                for (const auto& q : p) c += q.cast<double>();
+                c /= static_cast<double>(p.size());
+                return sins::computeObb(p, idx, yaw_only_, yaw_only_ ? localUp(floor_planes_, c) : Eigen::Vector3d::UnitZ());
+            };
+            const Obb ba = fit(a), bbx = fit(b);
+            if (!boxOk(ba, a) || !boxOk(bbx, b)) continue;
+            if (std::max(ba.size.x(), ba.size.y()) > pair_split_max_part_ || std::max(bbx.size.x(), bbx.size.y()) > pair_split_max_part_) continue;
+            const bool a_big = a.size() >= b.size();
+            Fused g;
+            g.mask = f.mask; g.yolo_refined = f.yolo_refined; g.yolo_class = f.yolo_class; g.yolo_track_id = -1;
+            g.box = a_big ? bbx : ba; g.pts = a_big ? std::move(b) : std::move(a);
+            f.box = a_big ? ba : bbx; f.pts = a_big ? std::move(a) : std::move(b);
+            extra.push_back(std::move(g));
+            ++pair_split_cut_;
+        }
+        for (auto& g : extra) fused.push_back(std::move(g));
+        if (pair_split_seen_ / 2000 != (pair_split_seen_ - fused.size() + extra.size()) / 2000)
+            RCLCPP_INFO(get_logger(), "pair split: %zu of %zu candidates cut (%zu objects seen)", pair_split_cut_, pair_split_candidates_, pair_split_seen_);
     }
 
     // see fragment_merge_gap_ratio's own comment
@@ -2008,6 +2097,7 @@ private:
 
         fused.erase(std::remove_if(fused.begin(), fused.end(), [](const Fused& f) { return f.absorbed; }), fused.end());
         if (fragment_merge_gap_ratio_ > 0.0) mergeAtObjectScale(fused);
+        if (pair_split_min_length_ > 0.0 && yaw_only_) splitPairs(fused);
 
         // ---- publish ----
         vision_msgs::msg::Detection3DArray arr;
