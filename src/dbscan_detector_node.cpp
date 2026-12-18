@@ -350,6 +350,11 @@ public:
         pair_split_min_part_ = declare_parameter<double>("pair_split_min_part", 0.3);
         pair_split_max_part_ = declare_parameter<double>("pair_split_max_part", 1.0);
         pair_split_min_points_ = declare_parameter<int>("pair_split_min_points", 15);
+        // (v2, 19/12) pair_split_moving_radius > 0: only an object whose centre lies within this horizontal distance of the
+        // predicted position (pos + vel x age) of a track published DYNAMIC on tracks_topic (last message, at most 0.5 s old)
+        // is cut: parked bikes, bollards and other still objects are never cut (v1 A/B: ~2800 cuts per 16_w1 run, pdprev
+        // seq0 veto). 0 = v1 behaviour (no gate).
+        pair_split_moving_radius_ = declare_parameter<double>("pair_split_moving_radius", 0.0);
         {
             const auto v = declare_parameter<std::vector<std::string>>("pair_split_classes", std::vector<std::string>{"person"});
             pair_split_classes_ = std::set<std::string>(v.begin(), v.end());
@@ -435,7 +440,7 @@ public:
         wall_markers_sub_ = create_subscription<visualization_msgs::msg::MarkerArray>(
             "/sins/static_structures/wall_markers", rclcpp::QoS(10),
             [this](const visualization_msgs::msg::MarkerArray::ConstSharedPtr msg) { onWallMarkers(msg); });
-        if (fusion_late_leaves_motion_comp_)
+        if (fusion_late_leaves_motion_comp_ || pair_split_moving_radius_ > 0.0)
             tracks_sub_ = create_subscription<vision_msgs::msg::Detection3DArray>(
                 tracks_topic_, rclcpp::QoS(10), [this](const vision_msgs::msg::Detection3DArray::ConstSharedPtr msg) {
                     tracks_.clear();
@@ -444,7 +449,7 @@ public:
                         if (d.results.empty()) continue;
                         const auto& v = d.results[0].pose.pose.position;   // tracker_node: results[0] = status, pose = velocity
                         tracks_.push_back({Eigen::Vector3d(d.bbox.center.position.x, d.bbox.center.position.y, d.bbox.center.position.z),
-                                           Eigen::Vector3d(v.x, v.y, v.z)});
+                                           Eigen::Vector3d(v.x, v.y, v.z), d.results[0].hypothesis.class_id == "dynamic"});
                     }
                 });
         lidar_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
@@ -922,6 +927,8 @@ private:
     double pair_split_min_length_{0.0}, pair_split_max_length_{1.6}, pair_split_min_height_{1.0}, pair_split_max_height_{2.2};
     double pair_split_bin_{0.05}, pair_split_valley_ratio_{0.35}, pair_split_min_part_{0.3}, pair_split_max_part_{1.0};
     int pair_split_min_points_{15};
+    double pair_split_moving_radius_{0.0};
+    size_t pair_split_not_moving_ = 0;
     std::set<std::string> pair_split_classes_;
     size_t pair_split_seen_ = 0, pair_split_cut_ = 0, pair_split_candidates_ = 0;
     size_t splits_undone_ = 0, splits_seen_ = 0, split_masked_log_ = 0;
@@ -938,7 +945,7 @@ private:
     double occ_ms_ = 0.0;
     double scale_merge_ms_ = 0.0;
     size_t late_compensated_ = 0, fragments_merged_ = 0;   // diagnostics
-    struct TrackState { Eigen::Vector3d pos, vel; };
+    struct TrackState { Eigen::Vector3d pos, vel; bool dynamic = false; };
     std::vector<TrackState> tracks_;
     double tracks_stamp_ = 0.0;
     rclcpp::Subscription<vision_msgs::msg::Detection3DArray>::SharedPtr tracks_sub_;
@@ -1073,8 +1080,12 @@ private:
     }
 
     // pair_split (see the parameter's comment)
-    void splitPairs(std::vector<Fused>& fused) {
+    void splitPairs(std::vector<Fused>& fused, double stamp) {
         std::vector<Fused> extra;
+        std::vector<Eigen::Vector2d> moving;   // predicted positions of the DYNAMIC tracks (pair_split_moving_radius)
+        if (pair_split_moving_radius_ > 0.0 && std::abs(stamp - tracks_stamp_) <= 0.5)
+            for (const auto& t : tracks_)
+                if (t.dynamic) { const Eigen::Vector3d q = t.pos + t.vel * (stamp - tracks_stamp_); moving.emplace_back(q.x(), q.y()); }
         for (auto& f : fused) {
             ++pair_split_seen_;
             if (!f.yolo_class.empty() && !pair_split_classes_.count(f.yolo_class)) continue;
@@ -1082,6 +1093,12 @@ private:
             if (L < pair_split_min_length_ || L > pair_split_max_length_) continue;
             if (f.box.size.z() < pair_split_min_height_ || f.box.size.z() > pair_split_max_height_) continue;
             if (static_cast<int>(f.pts.size()) < 2 * pair_split_min_points_) continue;
+            if (pair_split_moving_radius_ > 0.0) {
+                bool near = false;
+                for (const auto& m : moving)
+                    if (std::hypot(m.x() - f.box.center.x(), m.y() - f.box.center.y()) <= pair_split_moving_radius_) { near = true; break; }
+                if (!near) { ++pair_split_not_moving_; continue; }
+            }
             ++pair_split_candidates_;
             const Eigen::Matrix3d R = f.box.rotation.toRotationMatrix();
             const Eigen::Vector3d u = f.box.size.x() >= f.box.size.y() ? R.col(0) : R.col(1);
@@ -1129,7 +1146,7 @@ private:
         }
         for (auto& g : extra) fused.push_back(std::move(g));
         if (pair_split_seen_ / 2000 != (pair_split_seen_ - fused.size() + extra.size()) / 2000)
-            RCLCPP_INFO(get_logger(), "pair split: %zu of %zu candidates cut (%zu objects seen)", pair_split_cut_, pair_split_candidates_, pair_split_seen_);
+            RCLCPP_INFO(get_logger(), "pair split: %zu of %zu candidates cut (%zu objects seen, %zu skipped: no moving track)", pair_split_cut_, pair_split_candidates_, pair_split_seen_, pair_split_not_moving_);
     }
 
     // see fragment_merge_gap_ratio's own comment
@@ -2097,7 +2114,7 @@ private:
 
         fused.erase(std::remove_if(fused.begin(), fused.end(), [](const Fused& f) { return f.absorbed; }), fused.end());
         if (fragment_merge_gap_ratio_ > 0.0) mergeAtObjectScale(fused);
-        if (pair_split_min_length_ > 0.0 && yaw_only_) splitPairs(fused);
+        if (pair_split_min_length_ > 0.0 && yaw_only_) splitPairs(fused, pending_.stamp);
 
         // ---- publish ----
         vision_msgs::msg::Detection3DArray arr;
