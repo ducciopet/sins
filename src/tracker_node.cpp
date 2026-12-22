@@ -1033,6 +1033,15 @@ public:
         // An alive donor is retired so the object is not reported twice. Class-agnostic: the class comes from the camera.
         exit_class_heir_dist_ = declare_parameter<double>("track_exit_class_heir_dist", -1.0);
         exit_class_heir_age_ = declare_parameter<double>("track_exit_class_heir_age", 2.0);
+        // THIN CLASS GATE (track_thin_class_max_length [m], 0 = off; 22/12, post paper-v2). A sign pole or bollard next to a
+        // parked vehicle, bike or scooter takes the class of its neighbour from the image and is then published
+        // potentially_dynamic for as long as it is seen (CODa dev: two poles, ~120 FP per repetition). A still track with a
+        // non-person movable class whose box is thinner than max_length x max_width in plan and taller than min_aspect x its
+        // plan length is not published as potentially_dynamic. Output only: class, association and motion state are untouched,
+        // so a real object seen edge-on comes back as soon as its box grows, and a moving one is never affected.
+        thin_class_max_length_ = declare_parameter<double>("track_thin_class_max_length", 0.0);
+        thin_class_max_width_ = declare_parameter<double>("track_thin_class_max_width", 0.3);
+        thin_class_min_aspect_ = declare_parameter<double>("track_thin_class_min_aspect", 2.0);
         inherit_probation_ = declare_parameter<double>("track_inherit_motion_probation", -1.0);
         inherit_probation_ratio_ = declare_parameter<double>("track_inherit_motion_probation_ratio", 0.5);
         // OUT-OF-FOV RE-ACQUISITION (track_reacquire_radius, < 0 = off; 27/11, post paper-v1). After the global
@@ -3911,7 +3920,16 @@ private:
             // of collapsing into "static"; "static" is everything else, INCLUDING a track classified as a
             // non-whitelisted class (e.g. "chair") — that class still shows in the text label, it just doesn't
             // grant the potentially_dynamic exemption, same as v1.
-            const bool potentially_dynamic = !dynamic && potentiallyDynamic(tr);
+            const auto& psize = tr.group_rep == id ? tr.group_size : tr.size;   // the box published below (person boxes excluded)
+            const double plan_l = std::max(psize.x, psize.y), plan_w = std::min(psize.x, psize.y);
+            const bool thin_class = thin_class_max_length_ > 0.0 && !dynamic && isDynamicClass(tr.best_class) && tr.best_class != "person" &&
+                                    plan_l < thin_class_max_length_ && plan_w < thin_class_max_width_ && psize.z > thin_class_min_aspect_ * plan_l;
+            if (thin_class) {   // see track_thin_class_max_length
+                ++thin_class_blocks_;
+                RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000, "thin class gate: %d outputs held back (total), last #%d '%s' [%.2f,%.2f,%.2f]",
+                                     thin_class_blocks_, id, tr.best_class.c_str(), psize.x, psize.y, psize.z);
+            }
+            const bool potentially_dynamic = !dynamic && potentiallyDynamic(tr) && !thin_class;
             const char* status = dynamic ? "dynamic" : (potentially_dynamic ? "potentially_dynamic" : "static");
             dbgCsv(header, id, tr, !coasting, confirm_ticks, sticky_count, dbg_size_ok, coasting ? "coasting_pub" : status);
 
@@ -4330,6 +4348,8 @@ private:
     double exit_class_heir_dist_{-1.0}, exit_class_heir_age_{2.0};
     std::deque<ClassGrave> class_graves_;
     int exit_class_heirs_{0};
+    double thin_class_max_length_{0.0}, thin_class_max_width_{0.3}, thin_class_min_aspect_{2.0};   // see track_thin_class_max_length
+    int thin_class_blocks_{0};
     bool disocclusion_person_exempt_{false};
     std::pair<double, double> disocclusion_person_speed_{0.8, 2.2}, disocclusion_person_height_{1.0, 1.9},
                               disocclusion_person_footprint_{0.3, 0.9};
