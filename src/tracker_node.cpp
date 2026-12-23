@@ -4013,6 +4013,10 @@ private:
         const auto t0 = std::chrono::steady_clock::now();
         if (vehicle_box_fit_ && std::any_of(v.begin(), v.end(), [&](const auto& a) { return vehicle_boxes_.classes.count(a.cls) > 0; })) {
             // the points of this very scan only (dbscan_detector_node publishes them just before the boxes)
+            // the executor may have picked the boxes first: take a cloud that arrived in the meantime (no waiting)
+            sensor_msgs::msg::PointCloud2 m;
+            rclcpp::MessageInfo info;
+            while (sub_thin_->take(m, info)) latest_thin_ = std::make_shared<sensor_msgs::msg::PointCloud2>(std::move(m));
             if (latest_thin_ && std::abs(rclcpp::Time(header.stamp).seconds() - stampSec(latest_thin_->header.stamp)) < 1e-4) {
                 std::vector<std::array<float, 3>> pts;
                 pts.reserve(latest_thin_->width * latest_thin_->height);

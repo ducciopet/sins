@@ -15,7 +15,7 @@
 //  fit   = refit(): the box yaw is the PCA of the footprint, systematically turned when two faces are seen (an L). The box is
 //          refitted on this scan's points inside it with an L-shape fit (closeness criterion, Zhang et al. 2017), unless the
 //          robot stands in front of one side only: then one face is seen and the published box stays.
-//  reach = after the fit, a box with a side longer than `face` grows along the visible flank to the last point in line with it.
+//  reach = after the fit, a box with a side longer than the widest vehicle of its class grows along the visible flank to the last point in line with it.
 //  unite = the views of one vehicle in a scan become one box first; a parked vehicle seen only in a piece inside its last
 //          published box keeps that box.
 // Reference implementation and offline study: jo_sim eval/scripts/analysis/vehicle_box.py (mode RI, rules UK), vehicle_yaw.py (VE).
@@ -85,7 +85,7 @@ public:
         if ((u0 <= ru && ru <= u1) || (v0 <= rv && rv <= v1)) return;
         const double U = (u0 + u1) / 2, V = (v0 + v1) / 2, c = std::cos(a), s = std::sin(a);
         o.box = {b.x + U * c - V * s, b.y + U * s + V * c, std::max(u1 - u0, 0.02), std::max(v1 - v0, 0.02), a};
-        if (with_reach) o.box = reachAlongFlank(o.box, level, rx, ry, cls_it->second.max_l);
+        if (with_reach) o.box = reachAlongFlank(o.box, level, rx, ry, cls_it->second);
         o.refitted = true;
     }
 
@@ -178,7 +178,7 @@ private:
         return std::abs(d - M_PI / 2);
     }
     static bool sameLength(const Box& a, const Box& b) { return std::abs(a.l - b.l) <= 0.2 * std::max(a.l, b.l); }
-    static bool samePose(const Box& a, const Box& b) { return std::hypot(a.x - b.x, a.y - b.y) <= 0.5 && yawDiff(a.yaw, b.yaw) <= 20.0 * M_PI / 180.0 && sameLength(a, b); }
+    static bool samePose(const Box& a, const Box& b) { return std::hypot(a.x - b.x, a.y - b.y) <= 0.5 && yawDiff(a.yaw, b.yaw) <= 20.0 * M_PI / 180.0 + 1e-6 && sameLength(a, b); }
     // [lo, hi] grown to `size` on the side away from the robot's coordinate r (both sides when the robot is alongside)
     static std::pair<double, double> grow(double lo, double hi, double size, double r) {
         if (hi - lo >= size) return {lo, hi};
@@ -243,9 +243,9 @@ private:
         }
         return yaw;
     }
-    Box reachAlongFlank(const Box& x, const std::vector<std::pair<double, double>>& pts, double rx, double ry, double max_l) const {
+    Box reachAlongFlank(const Box& x, const std::vector<std::pair<double, double>>& pts, double rx, double ry, const ClassSize& k) const {
         const Box b = longSideFirst(x);
-        if (b.l < face) return x;
+        if (b.l < k.max_w) return x;                                // it could still be a front/rear end
         const auto [ru, rv] = local(rx, ry, b.x, b.y, b.yaw);
         const double away = ru > 0 ? -1.0 : 1.0, flank = (rv > 0 ? 1.0 : -1.0) * b.w / 2;
         std::vector<double> d;
@@ -256,7 +256,7 @@ private:
         std::sort(d.begin(), d.end());
         double end = b.l / 2;
         for (double q : d) { if (q - end > 1.0) break; end = q; }   // [m] largest gap (windows, wheel arches)
-        if (end - b.l / 2 < 0.1 || end + b.l / 2 > max_l) return x;
+        if (end - b.l / 2 < 0.1 || end + b.l / 2 > k.max_l) return x;
         const double m = away * (end - b.l / 2) / 2;
         return {b.x + m * std::cos(b.yaw), b.y + m * std::sin(b.yaw), end + b.l / 2, b.w, b.yaw};
     }
