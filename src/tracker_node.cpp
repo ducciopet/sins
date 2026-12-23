@@ -1004,6 +1004,9 @@ public:
         // VEHICLE BOX COMPLETION (track_vehicle_box, default false; 23/12): only on the published ObstacleArray and its box
         // markers, see sins/vehicle_box.hpp. /sins/tracker/tracks keeps the tracks' own boxes (dbscan_detector_node reads it).
         vehicle_box_ = declare_parameter<bool>("track_vehicle_box", false);
+        vehicle_box_fit_ = declare_parameter<bool>("track_vehicle_box_fit", false);      // L-shape refit on this scan's cluster points
+        vehicle_box_reach_ = declare_parameter<bool>("track_vehicle_box_reach", false);  // + length along the visible flank (needs _fit)
+        vehicle_boxes_.unite = declare_parameter<bool>("track_vehicle_box_unite", false);
         // DISPLACEMENT-CONFIRMED SPEED (track_motion_consistency_window [s], < 0 = off). The KF speed of a static
         // object seen in part from a moving robot settles at a few tenths of m/s (its centre wanders), enough to pass
         // track_dynamic_speed_thresh; a mover's observed centre actually covers its speed x time. A tick counts as
@@ -1425,6 +1428,10 @@ public:
         sub_clusters_ = create_subscription<sensor_msgs::msg::PointCloud2>(
             fused_clusters_topic_, rclcpp::SensorDataQoS(),
             [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg) { latest_clusters_ = msg; });
+        if (vehicle_box_ && vehicle_box_fit_)
+            sub_thin_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+                "/sins/dbscan_detector/fused/points_thin", rclcpp::SensorDataQoS(),
+                [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg) { latest_thin_ = msg; });
         sub_ = create_subscription<vision_msgs::msg::Detection3DArray>(
             "/sins/dbscan_detector/fused/detections3d", rclcpp::QoS(10),
             [this](const vision_msgs::msg::Detection3DArray::ConstSharedPtr& msg) { onFused(msg); });
@@ -4000,9 +4007,23 @@ private:
             a.vx = o.twist.linear.x; a.vy = o.twist.linear.y; a.age = o.track_age;
             a.dynamic = o.status == jo_msgs::msg::Obstacle::STATUS_DYNAMIC;
             a.cls = tracks_.at(a.id).best_class;
+            a.z = o.pose.position.z; a.h = o.size.z;
             v.push_back(std::move(a));
         }
+        const auto t0 = std::chrono::steady_clock::now();
+        if (vehicle_box_fit_ && std::any_of(v.begin(), v.end(), [&](const auto& a) { return vehicle_boxes_.classes.count(a.cls) > 0; })) {
+            // the points of this very scan only (dbscan_detector_node publishes them just before the boxes)
+            if (latest_thin_ && std::abs(rclcpp::Time(header.stamp).seconds() - stampSec(latest_thin_->header.stamp)) < 1e-4) {
+                std::vector<std::array<float, 3>> pts;
+                pts.reserve(latest_thin_->width * latest_thin_->height);
+                sensor_msgs::PointCloud2ConstIterator<float> ix(*latest_thin_, "x"), iy(*latest_thin_, "y"), iz(*latest_thin_, "z");
+                for (; ix != ix.end(); ++ix, ++iy, ++iz) pts.push_back({*ix, *iy, *iz});
+                for (auto& a : v) { vehicle_boxes_.refit(pts, lidar_origin_.x(), lidar_origin_.y(), vehicle_box_reach_, a); vehicle_refitted_ += a.refitted; }
+            } else ++vehicle_no_points_;
+        }
         vehicle_boxes_.process(rclcpp::Time(header.stamp).seconds(), lidar_origin_.x(), lidar_origin_.y(), v);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        vehicle_ms_ += ms; vehicle_ms_max_ = std::max(vehicle_ms_max_, ms);
         std::vector<jo_msgs::msg::Obstacle> kept;
         for (size_t i = 0; i < v.size(); ++i) {
             const auto& a = v[i];
@@ -4038,7 +4059,8 @@ private:
         }
         msg.obstacles = std::move(kept);
         if (++vehicle_ticks_ % 100 == 0)
-            RCLCPP_INFO(get_logger(), "vehicle box: %ld completed, %ld joined in %ld ticks", vehicle_completed_, vehicle_joined_, vehicle_ticks_);
+            RCLCPP_INFO(get_logger(), "vehicle box: %ld completed, %ld joined in %ld ticks; %ld refitted, %ld scans without points; mean %.3f max %.3f ms",
+                        vehicle_completed_, vehicle_joined_, vehicle_ticks_, vehicle_refitted_, vehicle_no_points_, vehicle_ms_ / vehicle_ticks_, vehicle_ms_max_);
     }
 
     void appendTrackMarkers(visualization_msgs::msg::MarkerArray& out, int id, const Track& tr,
@@ -4118,7 +4140,9 @@ private:
     }
 
     std::string global_frame_;
-    bool vehicle_box_{false};
+    bool vehicle_box_{false}, vehicle_box_fit_{false}, vehicle_box_reach_{false};
+    long vehicle_refitted_{0}, vehicle_no_points_{0};
+    double vehicle_ms_{0}, vehicle_ms_max_{0};
     sins::VehicleBoxCompleter vehicle_boxes_;
     long vehicle_completed_{0}, vehicle_joined_{0}, vehicle_ticks_{0};
     bool debug_lifecycle_{false};
@@ -4203,7 +4227,8 @@ private:
     mutable long clusters_stamp_match_{0}, clusters_stamp_mismatch_{0};
     double point_shift_min_frac_{-1.0};
     bool point_shift_lifts_cons_{false}, point_shift_lifts_disocc_{false}, decay_fresh_only_{false}, point_shift_veto_{false};
-    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_clusters_;
+    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_clusters_, sub_thin_;
+    sensor_msgs::msg::PointCloud2::ConstSharedPtr latest_thin_;
     sensor_msgs::msg::PointCloud2::ConstSharedPtr latest_clusters_;
     std::string lidar_frame_;
     int disocclusion_pos_hist_window_{10};
