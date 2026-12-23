@@ -1007,6 +1007,9 @@ public:
         vehicle_box_fit_ = declare_parameter<bool>("track_vehicle_box_fit", false);      // L-shape refit on this scan's cluster points
         vehicle_box_reach_ = declare_parameter<bool>("track_vehicle_box_reach", false);  // + length along the visible flank (needs _fit)
         vehicle_boxes_.unite = declare_parameter<bool>("track_vehicle_box_unite", false);
+        // [m] 0 = off (23/12): a STILL obstacle of a vehicle class is published only once its box has been at least this long. A thin fixed
+        // object at the image edge takes "truck" on a few wrong votes, then leaves the view, where nothing can clear the class. Output only.
+        vehicle_min_length_ = declare_parameter<double>("track_vehicle_min_length", 0.0);
         // DISPLACEMENT-CONFIRMED SPEED (track_motion_consistency_window [s], < 0 = off). The KF speed of a static
         // object seen in part from a moving robot settles at a few tenths of m/s (its centre wanders), enough to pass
         // track_dynamic_speed_thresh; a mover's observed centre actually covers its speed x time. A tick counts as
@@ -3991,13 +3994,37 @@ private:
         last_published_ids_ = now_ids;
 
         pub_tracks_->publish(arr);
-        if (vehicle_box_ && lidar_tf_ok_) completeVehicleBoxes(header, obstacles, markers);
+        std::map<int, std::string> cls;   // published id -> class of its track
+        for (const auto& o : obstacles.obstacles) cls[static_cast<int>(o.track_id)] = tracks_.at(static_cast<int>(o.track_id)).best_class;
+        if (vehicle_box_ && lidar_tf_ok_) completeVehicleBoxes(header, obstacles, markers, cls);
+        if (vehicle_min_length_ > 0.0) dropShortVehicles(rclcpp::Time(header.stamp).seconds(), obstacles, markers, cls);
         pub_markers_->publish(markers);
         pub_obstacles_->publish(obstacles);
     }
 
+    // track_vehicle_min_length: longest side of the published box so far, per published id, forgotten 10 s after its last scan
+    void dropShortVehicles(double t, jo_msgs::msg::ObstacleArray& msg, visualization_msgs::msg::MarkerArray& markers, const std::map<int, std::string>& cls) {
+        for (auto it = longest_.begin(); it != longest_.end();) it = t - it->second.second > 10.0 ? longest_.erase(it) : std::next(it);
+        const auto drop = [&](const jo_msgs::msg::Obstacle& o) {
+            const int id = static_cast<int>(o.track_id);
+            auto& [len, last] = longest_[id];
+            len = std::max({len, o.size.x, o.size.y});
+            last = t;
+            const auto c = cls.find(id);
+            if (o.status == jo_msgs::msg::Obstacle::STATUS_DYNAMIC || len >= vehicle_min_length_ || c == cls.end() || !vehicle_boxes_.classes.count(c->second)) return false;
+            for (auto& m : markers.markers)
+                if (m.id == id && m.ns.rfind("tracks", 0) == 0) { m.action = visualization_msgs::msg::Marker::DELETE; m.points.clear(); }
+            if (++vehicle_short_ % 50 == 1) RCLCPP_INFO(get_logger(), "vehicle min length: %ld boxes not published, last #%d '%s' never longer than %.2f m", vehicle_short_, id, c->second.c_str(), len);
+            return true;
+        };
+        std::vector<jo_msgs::msg::Obstacle> kept;
+        for (auto& o : msg.obstacles) if (!drop(o)) kept.push_back(std::move(o));
+        msg.obstacles = std::move(kept);
+    }
+
     // track_vehicle_box: boxes, ids and joined pieces of the published vehicles (sins/vehicle_box.hpp); z and height unchanged
-    void completeVehicleBoxes(const std_msgs::msg::Header& header, jo_msgs::msg::ObstacleArray& msg, visualization_msgs::msg::MarkerArray& markers) {
+    void completeVehicleBoxes(const std_msgs::msg::Header& header, jo_msgs::msg::ObstacleArray& msg, visualization_msgs::msg::MarkerArray& markers,
+                              std::map<int, std::string>& cls) {
         std::vector<sins::VehicleBoxCompleter::Obstacle> v;
         for (const auto& o : msg.obstacles) {
             const auto& q = o.pose.orientation;
@@ -4062,6 +4089,8 @@ private:
             kept.push_back(std::move(o));
         }
         msg.obstacles = std::move(kept);
+        cls.clear();
+        for (const auto& a : v) if (a.keep) cls[a.out_id] = a.cls;
         if (++vehicle_ticks_ % 100 == 0)
             RCLCPP_INFO(get_logger(), "vehicle box: %ld completed, %ld joined in %ld ticks; %ld refitted, %ld scans without points; mean %.3f max %.3f ms",
                         vehicle_completed_, vehicle_joined_, vehicle_ticks_, vehicle_refitted_, vehicle_no_points_, vehicle_ms_ / vehicle_ticks_, vehicle_ms_max_);
@@ -4148,6 +4177,9 @@ private:
     long vehicle_refitted_{0}, vehicle_no_points_{0};
     double vehicle_ms_{0}, vehicle_ms_max_{0};
     sins::VehicleBoxCompleter vehicle_boxes_;
+    double vehicle_min_length_{0.0};
+    long vehicle_short_{0};
+    std::map<int, std::pair<double, double>> longest_;   // published id -> longest side so far [m], last scan [s]
     long vehicle_completed_{0}, vehicle_joined_{0}, vehicle_ticks_{0};
     bool debug_lifecycle_{false};
     std::string assignment_method_{"hungarian"};
