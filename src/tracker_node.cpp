@@ -287,6 +287,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "sins/vehicle_box.hpp"
 
 namespace {
 
@@ -1000,6 +1001,9 @@ public:
         veh_mem_max_len_ = declare_parameter<double>("track_vehicle_memory_max_len", 14.0);
         veh_mem_margin_ = declare_parameter<double>("track_vehicle_memory_margin", 0.3);
         veh_mem_dup_ticks_ = declare_parameter<int>("track_vehicle_memory_dup_ticks", 3);
+        // VEHICLE BOX COMPLETION (track_vehicle_box, default false; 23/12): only on the published ObstacleArray and its box
+        // markers, see sins/vehicle_box.hpp. /sins/tracker/tracks keeps the tracks' own boxes (dbscan_detector_node reads it).
+        vehicle_box_ = declare_parameter<bool>("track_vehicle_box", false);
         // DISPLACEMENT-CONFIRMED SPEED (track_motion_consistency_window [s], < 0 = off). The KF speed of a static
         // object seen in part from a moving robot settles at a few tenths of m/s (its centre wanders), enough to pass
         // track_dynamic_speed_thresh; a mover's observed centre actually covers its speed x time. A tick counts as
@@ -3980,8 +3984,61 @@ private:
         last_published_ids_ = now_ids;
 
         pub_tracks_->publish(arr);
+        if (vehicle_box_ && lidar_tf_ok_) completeVehicleBoxes(header, obstacles, markers);
         pub_markers_->publish(markers);
         pub_obstacles_->publish(obstacles);
+    }
+
+    // track_vehicle_box: boxes, ids and joined pieces of the published vehicles (sins/vehicle_box.hpp); z and height unchanged
+    void completeVehicleBoxes(const std_msgs::msg::Header& header, jo_msgs::msg::ObstacleArray& msg, visualization_msgs::msg::MarkerArray& markers) {
+        std::vector<sins::VehicleBoxCompleter::Obstacle> v;
+        for (const auto& o : msg.obstacles) {
+            const auto& q = o.pose.orientation;
+            sins::VehicleBoxCompleter::Obstacle a;
+            a.id = static_cast<int>(o.track_id);
+            a.box = {o.pose.position.x, o.pose.position.y, o.size.x, o.size.y, std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))};
+            a.vx = o.twist.linear.x; a.vy = o.twist.linear.y; a.age = o.track_age;
+            a.dynamic = o.status == jo_msgs::msg::Obstacle::STATUS_DYNAMIC;
+            a.cls = tracks_.at(a.id).best_class;
+            v.push_back(std::move(a));
+        }
+        vehicle_boxes_.process(rclcpp::Time(header.stamp).seconds(), lidar_origin_.x(), lidar_origin_.y(), v);
+        std::vector<jo_msgs::msg::Obstacle> kept;
+        for (size_t i = 0; i < v.size(); ++i) {
+            const auto& a = v[i];
+            auto o = msg.obstacles[i];
+            const auto marker = std::find_if(markers.markers.begin(), markers.markers.end(), [&](const auto& m) { return m.ns == "tracks" && m.id == a.id; });
+            if (!a.keep) {
+                ++vehicle_joined_;
+                if (marker != markers.markers.end()) { marker->action = visualization_msgs::msg::Marker::DELETE; marker->points.clear(); }
+                continue;
+            }
+            o.track_id = static_cast<uint32_t>(a.out_id);
+            if (a.changed) {
+                ++vehicle_completed_;
+                o.pose.position.x = a.box.x; o.pose.position.y = a.box.y;
+                o.pose.orientation.x = o.pose.orientation.y = 0.0;
+                o.pose.orientation.z = std::sin(a.box.yaw / 2); o.pose.orientation.w = std::cos(a.box.yaw / 2);
+                o.size.x = a.box.l; o.size.y = a.box.w;
+                if (marker != markers.markers.end()) {
+                    static const int edges[12][2] = {{0, 1}, {1, 3}, {3, 2}, {2, 0}, {4, 5}, {5, 7}, {7, 6}, {6, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+                    marker->points.clear();
+                    const double c = std::cos(a.box.yaw), s = std::sin(a.box.yaw);
+                    for (const auto& e : edges)
+                        for (int k : {e[0], e[1]}) {
+                            const double lx = ((k & 1) ? 0.5 : -0.5) * a.box.l, ly = ((k & 2) ? 0.5 : -0.5) * a.box.w;
+                            geometry_msgs::msg::Point p;
+                            p.x = a.box.x + c * lx - s * ly; p.y = a.box.y + s * lx + c * ly;
+                            p.z = o.pose.position.z + ((k & 4) ? 0.5 : -0.5) * o.size.z;
+                            marker->points.push_back(p);
+                        }
+                }
+            }
+            kept.push_back(std::move(o));
+        }
+        msg.obstacles = std::move(kept);
+        if (++vehicle_ticks_ % 100 == 0)
+            RCLCPP_INFO(get_logger(), "vehicle box: %ld completed, %ld joined in %ld ticks", vehicle_completed_, vehicle_joined_, vehicle_ticks_);
     }
 
     void appendTrackMarkers(visualization_msgs::msg::MarkerArray& out, int id, const Track& tr,
@@ -4061,6 +4118,9 @@ private:
     }
 
     std::string global_frame_;
+    bool vehicle_box_{false};
+    sins::VehicleBoxCompleter vehicle_boxes_;
+    long vehicle_completed_{0}, vehicle_joined_{0}, vehicle_ticks_{0};
     bool debug_lifecycle_{false};
     std::string assignment_method_{"hungarian"};
     bool assignment_components_ = false;
