@@ -77,7 +77,7 @@ Tested on Ubuntu 24.04 with ROS 2 Jazzy, an NVIDIA GPU and CUDA.
 # in a colcon workspace
 cd ~/ros2_ws/src
 git clone https://github.com/ducciopet/sins.git
-# also needed: jo_msgs (ObstacleArray) and realsense2_camera_msgs
+# also needed: jo_msgs (ObstacleArray, in https://github.com/ducciopet/jo_sim) and realsense2_camera_msgs
 rosdep install --from-paths . --ignore-src -y
 pip install ultralytics lap          # YOLO segmentation + ByteTrack
 cd ~/ros2_ws && colcon build --packages-select sins --symlink-install
@@ -109,7 +109,11 @@ For a new robot, start from `env:=indoor` or `env:=outdoor` and set the sensor t
 - **Code.** Tag [`paper-v2`](https://github.com/ducciopet/sins/tree/paper-v2) (`220a266`). `main` has the same code plus this documentation.
 - **Profiles.** `cfg/paper_<dataset>`: byte-identical to the frozen ones, with md5s in [`cfg/README.md`](cfg/README.md).
 - **YOLO.** `weights/yolo26s-seg.pt`, with ByteTrack.
-- **Evaluation.** The scoring harness is not part of this ROS package.
+- **Evaluation.** Dataset converters, run scripts and metrics are in [`eval/`](eval/README.md).
+
+## Licence
+
+The code is released under the [MIT licence](LICENSE). The YOLO weights in `weights/` are AGPL-3.0 (Ultralytics) and `include/sins/gseg3d/` is BSD 3-Clause; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## Citation
 
