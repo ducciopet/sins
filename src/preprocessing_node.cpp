@@ -223,6 +223,7 @@
 #include <vector>
 #include <memory>
 #include "sins/ground_grid.hpp"
+#include "sins/range_image.hpp"
 
 class PreprocessingNode : public rclcpp::Node {
 public:
@@ -537,6 +538,9 @@ public:
         // the scan above the ground before the wall strip and the adaptive voxel, global frame; published only if somebody listens
         // (tracker_node with track_occupied_share > 0)
         pub_lidar_above_ground_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/sins/lidar/above_ground", qos);
+        // the full raw scan as an image of distances (include/sins/range_image.hpp), sensor frame; published only if somebody listens
+        // (tracker_node with track_free_before_share > 0)
+        pub_lidar_range_image_ = this->create_publisher<sensor_msgs::msg::Image>("/sins/lidar/range_image", qos);
 
         // Ground model used by every floor/roof crop (heightAboveGround): "planes" = the per-camera floor planes from
         // static_structures_node (min over them), the lab default; "grid" = a terrain-following height map grown from
@@ -811,6 +815,9 @@ private:
     std::shared_ptr<message_filters::Synchronizer<SyncPolicy>> sync_;
 
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_lidar_processed_, pub_lidar_above_ground_;
+    rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr pub_lidar_range_image_;
+    double range_image_ms_{0.0}, range_image_ms_max_{0.0};
+    long range_image_n_{0};
     std::string ground_model_{"planes"};
     std::unique_ptr<sins::GroundGrid> ground_grid_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_ground_grid_;
@@ -3103,6 +3110,22 @@ private:
             for (const auto& p : global_cloud.points) { *x = p.x; *y = p.y; *z = p.z; ++x; ++y; ++z; }
             above.header = out.header;
             pub_lidar_above_ground_->publish(above);
+        }
+        if (pub_lidar_range_image_->get_subscription_count() > 0) {
+            const auto ti = std::chrono::steady_clock::now();
+            sensor_msgs::msg::Image img;
+            img.header = lidar_msg->header;
+            img.header.frame_id = lidar_frame_;
+            img.width = sins::range_image::kCols; img.height = sins::range_image::kRows;
+            img.encoding = "16UC1"; img.step = img.width * 2;
+            img.data.assign(static_cast<size_t>(img.step) * img.height, 0);
+            auto* px = reinterpret_cast<uint16_t*>(img.data.data());
+            for (const auto& p : raw_cloud.points) sins::range_image::add(px, p.x, p.y, p.z);
+            pub_lidar_range_image_->publish(img);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti).count();
+            range_image_ms_ += ms; range_image_ms_max_ = std::max(range_image_ms_max_, ms);
+            if (++range_image_n_ % 100 == 0)
+                RCLCPP_INFO(this->get_logger(), "range image: %ld scans, mean %.2f max %.2f ms", range_image_n_, range_image_ms_ / range_image_n_, range_image_ms_max_);
         }
         if (preproc_pass_timing_) {
             const auto tp6 = std::chrono::steady_clock::now();

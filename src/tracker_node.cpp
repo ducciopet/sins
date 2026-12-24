@@ -266,6 +266,7 @@
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <jo_msgs/msg/obstacle_array.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
+#include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <tf2_ros/buffer.h>
@@ -274,6 +275,7 @@
 
 #include <Eigen/Dense>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <array>
 #include <cstdio>
@@ -287,6 +289,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "sins/range_image.hpp"
 #include "sins/vehicle_box.hpp"
 
 namespace {
@@ -438,6 +441,8 @@ struct Track {
     double dbg_pm_dist = -1.0, dbg_pm_dt = 0.0, dbg_pm_frac = -1.0;
     int dbg_pm_n = 0;
     std::deque<std::pair<double, std::vector<Eigen::Vector3f>>> pts_hist;   // (stamp, subsampled points), last ~1 s
+    int free_ticks = 0;       // track_free_before_share: consecutive ticks on which the place was seen empty before the object came
+    double dbg_free = -1.0;   // share of the points whose place was seen empty; -1 = not asked or cannot tell
     int dynamic_ticks = 0;   // consecutive ticks with (horizontal) speed >= track_dynamic_speed_thresh — see dynamic_confirm_ticks_
 
     // Semantic class: a majority vote across every tick that carried a YOLO class for this track (see
@@ -1017,6 +1022,12 @@ public:
         // least this share of its points already had a point in the scan 1 s earlier is a piece of static structure whose visible part slides
         // as the robot passes: unclassified -> not published, classified -> potentially dynamic. Output only. Needs /sins/lidar/above_ground.
         occupied_share_ = declare_parameter<double>("track_occupied_share", 0.0);
+        // [share] 0 = off (24/12): "the place was seen empty". An unclassified track that passes every motion test may still be held back by the
+        // disocclusion check (background revealed behind a mover) or by the person-size gate. In the scan taken when the box was one length back
+        // (0.5-3 s) a revealed background was HIDDEN and a sliding piece of wall was already THERE, while the place a real mover has just reached was
+        // EMPTY: the sensor saw past it. When at least this share of its points was seen empty on as many ticks in a row as the track needs to be
+        // called dynamic, neither check holds it back. Needs /sins/lidar/above_ground and /sins/lidar/range_image.
+        free_share_ = declare_parameter<double>("track_free_before_share", 0.0);
         // DISPLACEMENT-CONFIRMED SPEED (track_motion_consistency_window [s], < 0 = off). The KF speed of a static
         // object seen in part from a moving robot settles at a few tenths of m/s (its centre wanders), enough to pass
         // track_dynamic_speed_thresh; a mover's observed centre actually covers its speed x time. A tick counts as
@@ -1112,7 +1123,7 @@ public:
                 if (dbg_csv_) setvbuf(dbg_csv_, nullptr, _IOLBF, 0);
                 if (dbg_csv_) std::fprintf(dbg_csv_, "t,id,x,y,ox,oy,confirmed,matched,hits,missed,speed,dyn_ticks,confirm_ticks,"
                                                      "speed_ok,kf_conf,vote,disocc,size_ok,sticky,fov,cls,status,sx,sy,sz,"
-                                                     "vote_ratio,left_ok,cons_ok,large_travel,motion_ev,pm_dist,pm_dt,pm_frac,pm_n\n");
+                                                     "vote_ratio,left_ok,cons_ok,large_travel,motion_ev,pm_dist,pm_dt,pm_frac,pm_n,free,free_ticks\n");
             }
         }
         track_stationary_max_ticks_ = declare_parameter<int>("track_stationary_max_ticks", 50);
@@ -1442,7 +1453,11 @@ public:
             sub_thin_ = create_subscription<sensor_msgs::msg::PointCloud2>(
                 "/sins/dbscan_detector/fused/points_thin", rclcpp::SensorDataQoS(),
                 [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg) { latest_thin_ = msg; });
-        if (occupied_share_ > 0.0)
+        if (free_share_ > 0.0)
+            sub_range_ = create_subscription<sensor_msgs::msg::Image>(
+                "/sins/lidar/range_image", rclcpp::QoS(10),
+                [this](const sensor_msgs::msg::Image::ConstSharedPtr& msg) { keepRangeImage(msg); });
+        if (occupied_share_ > 0.0 || free_share_ > 0.0)
             sub_above_ = create_subscription<sensor_msgs::msg::PointCloud2>(
                 "/sins/lidar/above_ground", rclcpp::QoS(10),
                 [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg) { keepAboveGround(msg); });
@@ -3443,8 +3458,20 @@ private:
                 speed >= disocclusion_person_speed_.first && speed <= disocclusion_person_speed_.second &&
                 d.bbox.size.z >= disocclusion_person_height_.first && d.bbox.size.z <= disocclusion_person_height_.second &&
                 fp >= disocclusion_person_footprint_.first && fp <= disocclusion_person_footprint_.second;
-            const bool blocked_by_disocclusion = disocclusion && !classified_now && !had_dynamic_history && !seen_before && !travelled && !person_like &&
+            const bool held_by_disocclusion = disocclusion && !classified_now && !had_dynamic_history && !seen_before && !travelled && !person_like &&
                                                  !(point_shift_lifts_disocc_ && point_shift_evidence) && !proven;
+            // the place was seen empty before (track_free_before_share): see the parameter's own comment
+            tr.dbg_free = -1.0;
+            bool came_from_elsewhere = false;
+            if (free_share_ > 0.0) {
+                if (motion_evidence && !classified_now && !proven &&
+                    (held_by_disocclusion || (dynamic_constrain_size_ && !personSized(tr) && !tr.large_travel)))
+                    tr.dbg_free = freeBefore(tr, speed, msg->header);
+                tr.free_ticks = tr.dbg_free >= free_share_ ? tr.free_ticks + 1 : 0;
+                came_from_elsewhere = tr.free_ticks >= confirmTicks(tr);
+                free_lifted_ += held_by_disocclusion && came_from_elsewhere;
+            }
+            const bool blocked_by_disocclusion = held_by_disocclusion && !came_from_elsewhere;
             if (log_motion_block_ && disocclusion && !classified_now && !had_dynamic_history && !seen_before && travelled)
                 RCLCPP_WARN(get_logger(), "disocc_travel: track #%d pos=[%.2f,%.2f] size=[%.2f,%.2f,%.2f] hits=%d speed=%.2f",
                     tr.id, d.bbox.center.position.x, d.bbox.center.position.y, d.bbox.size.x, d.bbox.size.y, d.bbox.size.z,
@@ -3471,6 +3498,7 @@ private:
                     "track #%d: suppressed as a probable disocclusion artifact (background revealed behind another track)",
                     tr.id);
             tr.dynamic_ticks = ((motion_evidence || proven) && !blocked_by_disocclusion) ? tr.dynamic_ticks + 1 : 0;
+            if (came_from_elsewhere) tr.dynamic_ticks = std::max(tr.dynamic_ticks, tr.free_ticks);   // the ticks waited while held back count
             tr.dbg_speed_ok = speed_ok; tr.dbg_kf_conf = kf_vel_confident; tr.dbg_vote = point_vote_evidence;
             tr.dbg_disocc = blocked_by_disocclusion; tr.dbg_vote_ratio = voteRatio; tr.dbg_motion_ev = motion_evidence;
 
@@ -3858,12 +3886,8 @@ private:
             // background revealed behind one, a static object's box jittering) are by far the most common false
             // dynamic. Outside every FOV nothing can classify anything, so the longer wait would only delay real
             // movers (e.g. a person walking behind the robot): a shorter, separate debounce applies there.
-            const int confirm_ticks = isDynamicClass(tr.best_class) ? dynamic_confirm_ticks_
-                                    : insideAnyCameraFov(tr.kf.pos()) ? dynamic_confirm_ticks_unclassified_
-                                    : dynamic_confirm_ticks_unclassified_out_fov_;
-            const bool person_sized = std::abs(tr.size.x - dynamic_target_size_.x()) < dynamic_size_tolerance_.x() &&
-                                      std::abs(tr.size.y - dynamic_target_size_.y()) < dynamic_size_tolerance_.y() &&
-                                      std::abs(tr.size.z - dynamic_target_size_.z()) < dynamic_size_tolerance_.z();
+            const int confirm_ticks = confirmTicks(tr);
+            const bool person_sized = personSized(tr);
             const int confirm_eff = (person_size_confirm_ticks_ >= 0 && !isDynamicClass(tr.best_class) && person_sized)
                                     ? std::min(confirm_ticks, person_size_confirm_ticks_) : confirm_ticks;
             const bool debounced_dynamic = tr.dynamic_ticks >= confirm_eff;
@@ -3888,7 +3912,9 @@ private:
                 const bool sizeOk = std::abs(tr.size.x - dynamic_target_size_.x()) < dynamic_size_tolerance_.x() &&
                                     std::abs(tr.size.y - dynamic_target_size_.y()) < dynamic_size_tolerance_.y() &&
                                     std::abs(tr.size.z - dynamic_target_size_.z()) < dynamic_size_tolerance_.z();
-                if (!sizeOk && !tr.large_travel && !proven) dynamic = false;
+                const bool came = free_share_ > 0.0 && tr.free_ticks >= confirm_ticks;   // track_free_before_share
+                free_lifted_size_ += !sizeOk && !tr.large_travel && !proven && came;
+                if (!sizeOk && !tr.large_travel && !proven && !came) dynamic = false;
                 dbg_size_ok = sizeOk || tr.large_travel;
             }
             if (coasting) {
@@ -4028,6 +4054,75 @@ private:
             if (++bike_tall_ % 50 == 1) RCLCPP_INFO(get_logger(), "bike max height: %ld boxes not published, last #%d '%s' %.2f m high", bike_tall_, id, c->second.c_str(), o.size.z);
         }
         msg.obstacles = std::move(kept);
+    }
+
+    int confirmTicks(const Track& tr) const {
+        return isDynamicClass(tr.best_class) ? dynamic_confirm_ticks_
+             : insideAnyCameraFov(tr.kf.pos()) ? dynamic_confirm_ticks_unclassified_ : dynamic_confirm_ticks_unclassified_out_fov_;
+    }
+    bool personSized(const Track& tr) const {
+        return std::abs(tr.size.x - dynamic_target_size_.x()) < dynamic_size_tolerance_.x() &&
+               std::abs(tr.size.y - dynamic_target_size_.y()) < dynamic_size_tolerance_.y() &&
+               std::abs(tr.size.z - dynamic_target_size_.z()) < dynamic_size_tolerance_.z();
+    }
+
+    // track_free_before_share: the last scans as images of distances (/sins/lidar/range_image), oldest first, each with its global -> sensor pose
+    struct RangeScan { double t; sensor_msgs::msg::Image::ConstSharedPtr img; bool posed; Eigen::Isometry3d to_sensor; };
+    void keepRangeImage(const sensor_msgs::msg::Image::ConstSharedPtr& msg) {
+        if (msg->width != static_cast<uint32_t>(sins::range_image::kCols) || msg->height != static_cast<uint32_t>(sins::range_image::kRows) ||
+            msg->data.size() != static_cast<size_t>(msg->width) * msg->height * 2) return;
+        const double t = stampSec(msg->header.stamp);
+        if (!ranges_.empty() && t < ranges_.back().t - 1.0) ranges_.clear();   // clock jumped back (bag loop)
+        ranges_.push_back({t, msg, false, Eigen::Isometry3d::Identity()});
+        while (t - ranges_.front().t > 3.3) ranges_.pop_front();
+    }
+
+    // share of the box's points (at most ~200) that the scan taken when the box was one length back saw past; -1 = cannot tell
+    double freeBefore(const Track& tr, double speed, const std_msgs::msg::Header& header) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const double share = freeShare(tr, speed, header);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        free_ms_ += ms; free_ms_max_ = std::max(free_ms_max_, ms);
+        free_unknown_ += share < 0.0;
+        if (++free_asked_ % 500 == 0)
+            RCLCPP_INFO(get_logger(), "free before: %ld boxes asked, %ld without answer, %ld ticks lifted from the disocclusion check, %ld from the size gate; mean %.3f max %.3f ms",
+                        free_asked_, free_unknown_, free_lifted_, free_lifted_size_, free_ms_ / free_asked_, free_ms_max_);
+        return share;
+    }
+    double freeShare(const Track& tr, double speed, const std_msgs::msg::Header& header) {
+        const double t = stampSec(header.stamp);
+        {   // arrived in the meantime (no waiting)
+            rclcpp::MessageInfo info;
+            sensor_msgs::msg::PointCloud2 m;
+            while (sub_above_->take(m, info)) keepAboveGround(std::make_shared<sensor_msgs::msg::PointCloud2>(std::move(m)));
+            sensor_msgs::msg::Image im;
+            while (sub_range_->take(im, info)) keepRangeImage(std::make_shared<sensor_msgs::msg::Image>(std::move(im)));
+        }
+        sensor_msgs::msg::PointCloud2::ConstSharedPtr now;
+        for (const auto& c : above_) if (std::abs(t - stampSec(c->header.stamp)) < 1e-4) now = c;
+        const double lag = std::clamp(std::max(tr.size.x, tr.size.y) / std::max(speed, 1e-3), 0.5, 3.0);
+        RangeScan* before = nullptr;
+        double best = 0.15;   // [s]
+        for (auto& r : ranges_) if (std::abs(t - r.t - lag) <= best) { best = std::abs(t - r.t - lag); before = &r; }
+        if (!now || !before) return -1.0;
+        if (!before->posed) {
+            try {
+                const auto tf = tf_buffer_.lookupTransform(before->img->header.frame_id, global_frame_, rclcpp::Time(before->img->header.stamp)).transform;
+                before->to_sensor = Eigen::Translation3d(tf.translation.x, tf.translation.y, tf.translation.z) *
+                                    Eigen::Quaterniond(tf.rotation.w, tf.rotation.x, tf.rotation.y, tf.rotation.z);
+                before->posed = true;
+            } catch (const tf2::TransformException&) { return -1.0; }
+        }
+        jo_msgs::msg::Obstacle o;
+        const Eigen::Vector3d p = tr.kf.pos();
+        o.pose.position.x = p.x(); o.pose.position.y = p.y(); o.pose.position.z = p.z();
+        o.pose.orientation = tr.orientation; o.size = tr.size;
+        const auto u = pointsInBox(*now, o, 0.05, 0.0);
+        if (u.size() < 5) return -1.0;
+        const auto* img = reinterpret_cast<const uint16_t*>(before->img->data.data());
+        size_t n = 0, past = 0;
+        for (size_t i = 0; i < u.size(); i += std::max<size_t>(1, u.size() / 200)) { ++n; past += sins::range_image::sawPast(img, before->to_sensor * u[i]); }
+        return static_cast<double>(past) / static_cast<double>(n);
     }
 
     // track_occupied_share: the last scans above the ground (/sins/lidar/above_ground), oldest first
@@ -4287,6 +4382,10 @@ private:
     long occupied_dropped_{0}, occupied_ticks_{0}, occupied_no_cloud_{0};
     std::deque<sensor_msgs::msg::PointCloud2::ConstSharedPtr> above_;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_above_;
+    double free_share_{0.0}, free_ms_{0.0}, free_ms_max_{0.0};
+    long free_asked_{0}, free_unknown_{0}, free_lifted_{0}, free_lifted_size_{0};
+    std::deque<RangeScan> ranges_;
+    rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr sub_range_;
     long vehicle_short_{0};
     std::map<int, std::pair<double, double>> longest_;   // published id -> longest side so far [m], last scan [s]
     long vehicle_completed_{0}, vehicle_joined_{0}, vehicle_ticks_{0};
@@ -4355,14 +4454,14 @@ private:
         if (!dbg_csv_) return;
         const Eigen::Vector3d p = tr.kf.pos();
         std::fprintf(dbg_csv_, "%.3f,%d,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%d,%.2f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%s,%s,%.2f,%.2f,%.2f,"
-                               "%.2f,%d,%d,%d,%d,%.3f,%.2f,%.2f,%d\n",
+                               "%.2f,%d,%d,%d,%d,%.3f,%.2f,%.2f,%d,%.2f,%d\n",
             h.stamp.sec + h.stamp.nanosec * 1e-9, id, p.x(), p.y(), tr.last_obs.x, tr.last_obs.y, tr.confirmed ? 1 : 0,
             matched ? 1 : 0, tr.hits, tr.missed_in_a_row, planarSpeed(tr.kf.vel()), tr.dynamic_ticks, confirm_ticks,
             tr.dbg_speed_ok, tr.dbg_kf_conf, tr.dbg_vote, tr.dbg_disocc, size_ok ? 1 : 0, sticky,
             insideAnyCameraFov(p) ? 1 : 0, tr.best_class.empty() ? "-" : tr.best_class.c_str(), status,
             tr.size.x, tr.size.y, tr.size.z,
             tr.dbg_vote_ratio, tr.dbg_left_ok ? 1 : 0, tr.dbg_cons_ok ? 1 : 0, tr.large_travel ? 1 : 0,
-            tr.dbg_motion_ev ? 1 : 0, tr.dbg_pm_dist, tr.dbg_pm_dt, tr.dbg_pm_frac, tr.dbg_pm_n);
+            tr.dbg_motion_ev ? 1 : 0, tr.dbg_pm_dist, tr.dbg_pm_dt, tr.dbg_pm_frac, tr.dbg_pm_n, tr.dbg_free, tr.free_ticks);
     }
     Eigen::Vector3d dynamic_target_size_{0.5, 0.5, 1.7}, dynamic_size_tolerance_{0.8, 0.8, 1.0};
     std::string fused_clusters_topic_;
