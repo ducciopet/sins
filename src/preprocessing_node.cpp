@@ -534,6 +534,10 @@ public:
         pub_lidar_processed_ = this->create_publisher<sensor_msgs::msg::PointCloud2>(
             "/sins/lidar/processed", qos);
 
+        // the scan above the ground before the wall strip and the adaptive voxel, global frame; published only if somebody listens
+        // (tracker_node with track_occupied_share > 0)
+        pub_lidar_above_ground_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/sins/lidar/above_ground", qos);
+
         // Ground model used by every floor/roof crop (heightAboveGround): "planes" = the per-camera floor planes from
         // static_structures_node (min over them), the lab default; "grid" = a terrain-following height map grown from
         // the robot (include/sins/ground_grid.hpp): cameras near the robot, the full LiDAR scan where it reaches, the
@@ -806,7 +810,7 @@ private:
     message_filters::Subscriber<nav_msgs::msg::Odometry> sub_odom_;
     std::shared_ptr<message_filters::Synchronizer<SyncPolicy>> sync_;
 
-    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_lidar_processed_;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_lidar_processed_, pub_lidar_above_ground_;
     std::string ground_model_{"planes"};
     std::unique_ptr<sins::GroundGrid> ground_grid_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_ground_grid_;
@@ -3089,6 +3093,17 @@ private:
         out.header.stamp = lidar_msg->header.stamp;
         out.header.frame_id = global_frame_;
         pub_lidar_processed_->publish(out);
+        if (pub_lidar_above_ground_->get_subscription_count() > 0) {   // after the detection cloud, which must not wait for it
+            sensor_msgs::msg::PointCloud2 above;
+            sensor_msgs::PointCloud2Modifier mod(above);
+            mod.setPointCloud2Fields(3, "x", 1, sensor_msgs::msg::PointField::FLOAT32, "y", 1, sensor_msgs::msg::PointField::FLOAT32,
+                                     "z", 1, sensor_msgs::msg::PointField::FLOAT32);
+            mod.resize(global_cloud.points.size());
+            sensor_msgs::PointCloud2Iterator<float> x(above, "x"), y(above, "y"), z(above, "z");
+            for (const auto& p : global_cloud.points) { *x = p.x; *y = p.y; *z = p.z; ++x; ++y; ++z; }
+            above.header = out.header;
+            pub_lidar_above_ground_->publish(above);
+        }
         if (preproc_pass_timing_) {
             const auto tp6 = std::chrono::steady_clock::now();
             auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };

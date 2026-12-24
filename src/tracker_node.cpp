@@ -1010,6 +1010,10 @@ public:
         // [m] 0 = off (23/12): a STILL obstacle of a vehicle class is published only once its box has been at least this long. A thin fixed
         // object at the image edge takes "truck" on a few wrong votes, then leaves the view, where nothing can clear the class. Output only.
         vehicle_min_length_ = declare_parameter<double>("track_vehicle_min_length", 0.0);
+        // [share] 0 = off (24/12): a DYNAMIC box that claims to have left its place in the last second (speed x 1 s > its longest side) while at
+        // least this share of its points already had a point in the scan 1 s earlier is a piece of static structure whose visible part slides
+        // as the robot passes: unclassified -> not published, classified -> potentially dynamic. Output only. Needs /sins/lidar/above_ground.
+        occupied_share_ = declare_parameter<double>("track_occupied_share", 0.0);
         // DISPLACEMENT-CONFIRMED SPEED (track_motion_consistency_window [s], < 0 = off). The KF speed of a static
         // object seen in part from a moving robot settles at a few tenths of m/s (its centre wanders), enough to pass
         // track_dynamic_speed_thresh; a mover's observed centre actually covers its speed x time. A tick counts as
@@ -1435,6 +1439,10 @@ public:
             sub_thin_ = create_subscription<sensor_msgs::msg::PointCloud2>(
                 "/sins/dbscan_detector/fused/points_thin", rclcpp::SensorDataQoS(),
                 [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg) { latest_thin_ = msg; });
+        if (occupied_share_ > 0.0)
+            sub_above_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+                "/sins/lidar/above_ground", rclcpp::QoS(10),
+                [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg) { keepAboveGround(msg); });
         sub_ = create_subscription<vision_msgs::msg::Detection3DArray>(
             "/sins/dbscan_detector/fused/detections3d", rclcpp::QoS(10),
             [this](const vision_msgs::msg::Detection3DArray::ConstSharedPtr& msg) { onFused(msg); });
@@ -3997,9 +4005,86 @@ private:
         std::map<int, std::string> cls;   // published id -> class of its track
         for (const auto& o : obstacles.obstacles) cls[static_cast<int>(o.track_id)] = tracks_.at(static_cast<int>(o.track_id)).best_class;
         if (vehicle_box_ && lidar_tf_ok_) completeVehicleBoxes(header, obstacles, markers, cls);
+        if (occupied_share_ > 0.0 && lidar_tf_ok_) dropOccupied(header, obstacles, markers, cls);
         if (vehicle_min_length_ > 0.0) dropShortVehicles(rclcpp::Time(header.stamp).seconds(), obstacles, markers, cls);
         pub_markers_->publish(markers);
         pub_obstacles_->publish(obstacles);
+    }
+
+    // track_occupied_share: the last scans above the ground (/sins/lidar/above_ground), oldest first
+    void keepAboveGround(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg) {
+        const double t = stampSec(msg->header.stamp);
+        if (!above_.empty() && t < stampSec(above_.back()->header.stamp) - 1.0) above_.clear();   // clock jumped back (bag loop)
+        above_.push_back(msg);
+        while (t - stampSec(above_.front()->header.stamp) > 1.5) above_.pop_front();
+    }
+
+    // points of the cloud inside a yaw box grown by `margin` (x, y) and `margin_z`
+    static std::vector<Eigen::Vector3d> pointsInBox(const sensor_msgs::msg::PointCloud2& cloud, const jo_msgs::msg::Obstacle& o, double margin, double margin_z) {
+        const auto& q = o.pose.orientation;
+        const double yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)), c = std::cos(yaw), s = std::sin(yaw);
+        std::vector<Eigen::Vector3d> in;
+        sensor_msgs::PointCloud2ConstIterator<float> ix(cloud, "x"), iy(cloud, "y"), iz(cloud, "z");
+        for (; ix != ix.end(); ++ix, ++iy, ++iz) {
+            const double dx = *ix - o.pose.position.x, dy = *iy - o.pose.position.y;
+            if (std::abs(c * dx + s * dy) <= o.size.x / 2 + margin && std::abs(-s * dx + c * dy) <= o.size.y / 2 + margin &&
+                std::abs(*iz - o.pose.position.z) <= o.size.z / 2 + margin_z) in.emplace_back(*ix, *iy, *iz);
+        }
+        return in;
+    }
+
+    // share of the box's points (at most ~200) that had a point within max(0.15 m, 2% of the range) in the scan 1 s earlier; -1 = cannot tell
+    double occupiedBefore(const jo_msgs::msg::Obstacle& o, const sensor_msgs::msg::PointCloud2& now, const sensor_msgs::msg::PointCloud2& before) const {
+        const double r = std::max(0.15, 0.02 * std::hypot(o.pose.position.x - lidar_origin_.x(), o.pose.position.y - lidar_origin_.y()));
+        const auto u = pointsInBox(now, o, 0.05, 0.0);
+        if (u.size() < 5) return -1.0;
+        const auto old = pointsInBox(before, o, 0.05 + r, r);
+        size_t n = 0, hit = 0;
+        for (size_t i = 0; i < u.size(); i += std::max<size_t>(1, u.size() / 200)) {
+            ++n;
+            hit += std::any_of(old.begin(), old.end(), [&](const auto& p) { return (p - u[i]).squaredNorm() < r * r; });
+        }
+        return static_cast<double>(hit) / static_cast<double>(n);
+    }
+
+    void dropOccupied(const std_msgs::msg::Header& header, jo_msgs::msg::ObstacleArray& msg, visualization_msgs::msg::MarkerArray& markers, const std::map<int, std::string>& cls) {
+        const auto t0 = std::chrono::steady_clock::now();
+        sensor_msgs::msg::PointCloud2 m;
+        rclcpp::MessageInfo info;
+        while (sub_above_->take(m, info)) keepAboveGround(std::make_shared<sensor_msgs::msg::PointCloud2>(std::move(m)));   // arrived in the meantime (no waiting)
+        const double t = stampSec(header.stamp);
+        sensor_msgs::msg::PointCloud2::ConstSharedPtr now, before;
+        double best = 0.06;   // [s] a scan is taken for "1 s earlier" only this close to it
+        for (const auto& c : above_) {
+            const double age = t - stampSec(c->header.stamp);
+            if (std::abs(age) < 1e-4) now = c;
+            if (std::abs(age - 1.0) <= best) { best = std::abs(age - 1.0); before = c; }
+        }
+        occupied_no_cloud_ += !now || !before;
+        std::vector<jo_msgs::msg::Obstacle> kept;
+        for (auto& o : msg.obstacles) {
+            const bool ask = now && before && o.status == jo_msgs::msg::Obstacle::STATUS_DYNAMIC &&
+                             std::hypot(o.twist.linear.x, o.twist.linear.y) > std::max(o.size.x, o.size.y);
+            if (!ask || occupiedBefore(o, *now, *before) < occupied_share_) { kept.push_back(std::move(o)); continue; }
+            ++occupied_dropped_;
+            const int id = static_cast<int>(o.track_id);
+            const auto c = cls.find(id);
+            const bool classified = c != cls.end() && !c->second.empty();
+            for (auto& k : markers.markers) {
+                if (k.id != id || k.ns.rfind("tracks", 0) != 0) continue;
+                if (!classified) { k.action = visualization_msgs::msg::Marker::DELETE; k.points.clear(); }
+                else if (k.ns != "tracks_vel") { k.color.r = 0.15f; k.color.g = 0.85f; k.color.b = 0.15f; }   // green, as appendTrackMarkers
+            }
+            if (!classified) continue;
+            o.status = jo_msgs::msg::Obstacle::STATUS_POTENTIALLY_DYNAMIC;
+            kept.push_back(std::move(o));
+        }
+        msg.obstacles = std::move(kept);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        occupied_ms_ += ms; occupied_ms_max_ = std::max(occupied_ms_max_, ms);
+        if (++occupied_ticks_ % 100 == 0)
+            RCLCPP_INFO(get_logger(), "occupied before: %ld labels dropped in %ld ticks, %ld ticks without the two scans; mean %.3f max %.3f ms",
+                        occupied_dropped_, occupied_ticks_, occupied_no_cloud_, occupied_ms_ / occupied_ticks_, occupied_ms_max_);
     }
 
     // track_vehicle_min_length: longest side of the published box so far, per published id, forgotten 10 s after its last scan
@@ -4178,6 +4263,10 @@ private:
     double vehicle_ms_{0}, vehicle_ms_max_{0};
     sins::VehicleBoxCompleter vehicle_boxes_;
     double vehicle_min_length_{0.0};
+    double occupied_share_{0.0}, occupied_ms_{0.0}, occupied_ms_max_{0.0};
+    long occupied_dropped_{0}, occupied_ticks_{0}, occupied_no_cloud_{0};
+    std::deque<sensor_msgs::msg::PointCloud2::ConstSharedPtr> above_;
+    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_above_;
     long vehicle_short_{0};
     std::map<int, std::pair<double, double>> longest_;   // published id -> longest side so far [m], last scan [s]
     long vehicle_completed_{0}, vehicle_joined_{0}, vehicle_ticks_{0};
