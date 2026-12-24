@@ -1010,6 +1010,9 @@ public:
         // [m] 0 = off (23/12): a STILL obstacle of a vehicle class is published only once its box has been at least this long. A thin fixed
         // object at the image edge takes "truck" on a few wrong votes, then leaves the view, where nothing can clear the class. Output only.
         vehicle_min_length_ = declare_parameter<double>("track_vehicle_min_length", 0.0);
+        // [m] 0 = off (24/12): a STILL obstacle of a two-wheeler class taller than this is not published: a bicycle, motorcycle or scooter without
+        // its rider stays below ~1.4 m, a sign post beside parked ones does not. Output only.
+        bike_max_height_ = declare_parameter<double>("track_bike_max_height", 0.0);
         // [share] 0 = off (24/12): a DYNAMIC box that claims to have left its place in the last second (speed x 1 s > its longest side) while at
         // least this share of its points already had a point in the scan 1 s earlier is a piece of static structure whose visible part slides
         // as the robot passes: unclassified -> not published, classified -> potentially dynamic. Output only. Needs /sins/lidar/above_ground.
@@ -4007,8 +4010,24 @@ private:
         if (vehicle_box_ && lidar_tf_ok_) completeVehicleBoxes(header, obstacles, markers, cls);
         if (occupied_share_ > 0.0 && lidar_tf_ok_) dropOccupied(header, obstacles, markers, cls);
         if (vehicle_min_length_ > 0.0) dropShortVehicles(rclcpp::Time(header.stamp).seconds(), obstacles, markers, cls);
+        if (bike_max_height_ > 0.0) dropTallBikes(obstacles, markers, cls);
         pub_markers_->publish(markers);
         pub_obstacles_->publish(obstacles);
+    }
+
+    // track_bike_max_height
+    void dropTallBikes(jo_msgs::msg::ObstacleArray& msg, visualization_msgs::msg::MarkerArray& markers, const std::map<int, std::string>& cls) {
+        std::vector<jo_msgs::msg::Obstacle> kept;
+        for (auto& o : msg.obstacles) {
+            const int id = static_cast<int>(o.track_id);
+            const auto c = cls.find(id);
+            const bool bike = c != cls.end() && (c->second == "bicycle" || c->second == "motorcycle" || c->second == "motorbike");
+            if (!bike || o.status == jo_msgs::msg::Obstacle::STATUS_DYNAMIC || o.size.z <= bike_max_height_) { kept.push_back(std::move(o)); continue; }
+            for (auto& m : markers.markers)
+                if (m.id == id && m.ns.rfind("tracks", 0) == 0) { m.action = visualization_msgs::msg::Marker::DELETE; m.points.clear(); }
+            if (++bike_tall_ % 50 == 1) RCLCPP_INFO(get_logger(), "bike max height: %ld boxes not published, last #%d '%s' %.2f m high", bike_tall_, id, c->second.c_str(), o.size.z);
+        }
+        msg.obstacles = std::move(kept);
     }
 
     // track_occupied_share: the last scans above the ground (/sins/lidar/above_ground), oldest first
@@ -4262,7 +4281,8 @@ private:
     long vehicle_refitted_{0}, vehicle_no_points_{0};
     double vehicle_ms_{0}, vehicle_ms_max_{0};
     sins::VehicleBoxCompleter vehicle_boxes_;
-    double vehicle_min_length_{0.0};
+    double vehicle_min_length_{0.0}, bike_max_height_{0.0};
+    long bike_tall_{0};
     double occupied_share_{0.0}, occupied_ms_{0.0}, occupied_ms_max_{0.0};
     long occupied_dropped_{0}, occupied_ticks_{0}, occupied_no_cloud_{0};
     std::deque<sensor_msgs::msg::PointCloud2::ConstSharedPtr> above_;
