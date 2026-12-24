@@ -1028,6 +1028,10 @@ public:
         // EMPTY: the sensor saw past it. When at least this share of its points was seen empty on as many ticks in a row as the track needs to be
         // called dynamic, neither check holds it back. Needs /sins/lidar/above_ground and /sins/lidar/range_image.
         free_share_ = declare_parameter<double>("track_free_before_share", 0.0);
+        // false = off (24/12): the sensor, floor and camera poses of a tick are the robot's pose AT THE SCAN'S STAMP, not the latest one received. The
+        // latest one is already the next scan's when the tick runs late, so the result depended on the machine's timing. No waiting: when the pose
+        // at the stamp is not there, the latest one is used and counted in the log.
+        pose_at_stamp_ = declare_parameter<bool>("track_pose_at_scan_stamp", false);
         // DISPLACEMENT-CONFIRMED SPEED (track_motion_consistency_window [s], < 0 = off). The KF speed of a static
         // object seen in part from a moving robot settles at a few tenths of m/s (its centre wanders), enough to pass
         // track_dynamic_speed_thresh; a mover's observed centre actually covers its speed x time. A tick counts as
@@ -1500,10 +1504,25 @@ private:
         return d.results.empty() ? std::string() : d.results[0].hypothesis.class_id;
     }
 
+    // target <- source for this tick: the latest one, or with track_pose_at_scan_stamp the robot's pose at the scan's stamp. The mounting of the sensor on
+    // the robot stays the latest one (online calibration re-publishes it with its own stamps), hence the lookup through floor_frame_.
+    geometry_msgs::msg::TransformStamped tickTransform(const std::string& target, const std::string& source, const rclcpp::Time& stamp, bool global_is_target) {
+        if (pose_at_stamp_) {
+            ++pose_asked_;
+            try {
+                const tf2::TimePoint at = tf2_ros::fromRclcpp(stamp), latest = tf2::TimePointZero;
+                return tf_buffer_.lookupTransform(target, global_is_target ? at : latest, source, global_is_target ? latest : at, floor_frame_, tf2::durationFromSec(0.0));
+            } catch (const tf2::TransformException&) {
+                ++pose_missing_;   // not there (start-up, a gap, no floor_frame): the latest one
+            }
+        }
+        return tf_buffer_.lookupTransform(target, source, tf2::TimePointZero);
+    }
+
     // Refreshes each configured camera's live pose (global_frame_ -> camera) ONCE per tick, not per track —
     // see CamFov's own comment. Failure (TF not yet available) just marks that camera unusable this tick; FOV
     // checks fall back to whichever camera(s) ARE available, matching v1's own graceful degradation.
-    void refreshCameraTf() {
+    void refreshCameraTf(const rclcpp::Time& stamp) {
         for (auto& cam : cams_) {
             cam.tf_ok = false;
             {
@@ -1521,7 +1540,7 @@ private:
                 RCLCPP_INFO(get_logger(), "[%s] FOV pose from frame '%s'", cam.name.c_str(), frame.c_str());
             }
             try {
-                const auto tf = tf_buffer_.lookupTransform(frame, global_frame_, tf2::TimePointZero);
+                const auto tf = tickTransform(frame, global_frame_, stamp, false);
                 const auto& t = tf.transform;
                 Eigen::Isometry3d T = Eigen::Isometry3d::Identity();
                 T.linear() = Eigen::Quaterniond(t.rotation.w, t.rotation.x, t.rotation.y, t.rotation.z).toRotationMatrix();
@@ -1552,10 +1571,10 @@ private:
 
     // LiDAR origin in global_frame_ — the sensor origin isDisocclusionArtifact() rays from. Refreshed once per
     // tick, same pattern as refreshCameraTf().
-    void refreshLidarTf() {
+    void refreshLidarTf(const rclcpp::Time& stamp) {
         lidar_tf_ok_ = false;
         try {
-            const auto tf = tf_buffer_.lookupTransform(global_frame_, lidar_frame_, tf2::TimePointZero);
+            const auto tf = tickTransform(global_frame_, lidar_frame_, stamp, true);
             lidar_origin_ = Eigen::Vector3d(tf.transform.translation.x, tf.transform.translation.y, tf.transform.translation.z);
             lidar_tf_ok_ = true;
         } catch (const tf2::TransformException&) {
@@ -1563,7 +1582,7 @@ private:
         }
         floor_ok_ = false;
         try {
-            floor_z_ = tf_buffer_.lookupTransform(global_frame_, floor_frame_, tf2::TimePointZero).transform.translation.z;
+            floor_z_ = tickTransform(global_frame_, floor_frame_, stamp, true).transform.translation.z;
             floor_ok_ = true;
         } catch (const tf2::TransformException&) {
         }
@@ -2533,6 +2552,8 @@ private:
                         class_anchors_.size(), anchor_carrier_left_, anchor_carrier_blocked_);
         if (extent_assoc_margin_ >= 0.0)
             RCLCPP_INFO(get_logger(), "extent assoc: %zu candidate pairs inside a moving track's extent (total)", extent_matches_);
+        if (pose_at_stamp_)
+            RCLCPP_INFO(get_logger(), "pose at the scan's stamp: %ld asked, %ld not there, latest used (total)", pose_asked_, pose_missing_);
         if (static_anchor_r_ > 0.0)
             RCLCPP_INFO(get_logger(), "static anchor: %zu candidate pairs rejected (total)", static_anchor_rejects_);
         if (height_same_place_r_ > 0.0)
@@ -2578,8 +2599,8 @@ private:
                 if (left) ++anchor_carrier_left_;
                 return left;
             }), class_anchors_.end());
-        refreshCameraTf();  // once per tick, not per track — see its own comment
-        refreshLidarTf();
+        refreshCameraTf(msg->header.stamp);  // once per tick, not per track — see its own comment
+        refreshLidarTf(msg->header.stamp);
         std::map<size_t, std::vector<Eigen::Vector3f>> points_by_det = parsePointsByDetection(stamp);
 
         // Predicted position per track (this tick's Kalman prediction) + each track's own previous raw
@@ -4422,6 +4443,8 @@ private:
     std::string floor_frame_{"base_footprint"};
     double person_min_height_{1.7}, person_ray_offset_{0.07};
     double floor_z_{0.0};
+    bool pose_at_stamp_ = false;          // track_pose_at_scan_stamp
+    long pose_asked_ = 0, pose_missing_ = 0;
     bool floor_ok_{false};
     int first_class_confirm_ticks_{2};
     bool first_class_weak_keeps_streak_{false};
