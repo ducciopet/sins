@@ -166,6 +166,7 @@
     RANSAC).
 */
 #include <chrono>
+#include <cstring>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
@@ -501,6 +502,11 @@ public:
         // one after it, depending on which message came first. On: the frames are looked at in stamp order and the first one
         // that settles the choice (at or after the scan, or within half a period before it) closes it, later ones ignored.
         depth_pair_by_stamp_ = this->declare_parameter("depth_pair_by_stamp", false);
+        // depth_from_image (default false = off): cameras with a native cloud (aligned_depth_cloud_topic) are read from the sensor's own
+        // depth IMAGE (depth_topic, 16UC1) and deprojected here, the same points in the same order. The image is 1-2.5 MB where the
+        // cloud is 4-11 MB: it fits the receive buffer, none is lost, and one more hop in another process goes away.
+        // <camera>.depth_image_stride: every n-th pixel in u and v (2 for a depth computed at half size and repeated 2x2).
+        depth_from_image_ = this->declare_parameter("depth_from_image", false);
         // depth_cloud_reliable: the cameras' native depth clouds are received with reliable QoS. A dense stereo cloud is about
         // 10 MB, i.e. many packets: best effort loses the whole cloud with one packet. A retransmitted cloud can arrive one
         // scan late. Not tried in complete runs. Needs a RELIABLE publisher: with a best
@@ -565,6 +571,7 @@ public:
             gp.radius = this->declare_parameter("ground_grid_radius", std::max(lidar_range_x_, lidar_range_y_));
             gp.memory_s = this->declare_parameter("ground_grid_memory_s", gp.memory_s);
             gp.robot_radius = this->declare_parameter("ground_grid_robot_radius", gp.robot_radius);
+            gp.camera_min_age = this->declare_parameter("ground_grid_camera_min_age", gp.camera_min_age);
             gp.flat_cells = this->declare_parameter("ground_grid_flat_cells", false);   // 1/12: same output, faster
             gp.verify_flat = this->declare_parameter("ground_grid_verify_flat", false); // diagnosis: run both, count diffs
             ground_grid_ = std::make_unique<sins::GroundGrid>(gp);
@@ -666,6 +673,9 @@ private:
         // messages + the LiDAR scan stamps still waiting for a camera frame at/after them.
         std::deque<sensor_msgs::msg::PointCloud2::ConstSharedPtr> native_ring;
         std::deque<double> native_targets;
+        rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr sub_depth_image;   // depth_from_image
+        int depth_image_stride{1};
+        std::deque<sensor_msgs::msg::Image::ConstSharedPtr> held_depth;   // images that came before the camera_info
         size_t native_arrived{0};   // native clouds received so far (diagnostic)
         double last_processed_native_stamp{-1e9};
 
@@ -1000,7 +1010,7 @@ private:
     // available (this was tried first and empirically was NOT).
     bool has_odom_{false};
     Eigen::Matrix4d T_global_base_latest_{Eigen::Matrix4d::Identity()};
-    bool depth_pair_by_stamp_{false};
+    bool depth_pair_by_stamp_{false}, depth_from_image_{false};
     bool camera_pose_at_stamp_{false}, yolo_leaf_sync_{false}, yolo_leaf_aligned_path_{false}, depth_trigger_early_{false};
     double yolo_leaf_sync_tol_{0.07};
     bool yolo_leaf_sync_own_mask_{false};
@@ -1066,6 +1076,7 @@ private:
         // dataset timing constant, measured by projecting the LiDAR onto the images (CODa stereo bags: +0.1, the
         // conversion stamps frame i with scan i but frame i shows the scene of scan i+1). 0 = stamps are right.
         cam->image_time_offset = p("image_time_offset", 0.0);
+        cam->depth_image_stride = std::max(1, static_cast<int>(p("depth_image_stride", 1)));
         cam->ground_mask_topic = p("ground_mask_topic", std::string(""));
         cam->yolo_detections_topic = p("yolo_detections_topic", std::string(""));
         cam->yolo_mask_topic = p("yolo_mask_topic", std::string(""));
@@ -1099,6 +1110,11 @@ private:
         if (!cam->aligned_depth_cloud_topic.empty()) {
             // Native point cloud already deprojected upstream — no image to
             // decode or deproject on our side.
+            if (depth_from_image_)
+                cam->sub_depth_image = this->create_subscription<sensor_msgs::msg::Image>(
+                    cam->depth_topic, depth_cloud_reliable_ ? rclcpp::QoS(5).reliable() : rclcpp::SensorDataQoS(),
+                    [this, cam](const sensor_msgs::msg::Image::ConstSharedPtr& msg) { onDepthImage(*cam, msg); });
+            else
             cam->sub_aligned_depth_cloud = this->create_subscription<sensor_msgs::msg::PointCloud2>(
                 cam->aligned_depth_cloud_topic, depth_cloud_reliable_ ? rclcpp::QoS(5).reliable() : rclcpp::SensorDataQoS(),
                 [this, cam](const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg) { onNativeDepthArrival(*cam, msg); });
@@ -1373,6 +1389,8 @@ private:
         cam.fx_depth = msg->k[0]; cam.fy_depth = msg->k[4]; cam.cx_depth = msg->k[2]; cam.cy_depth = msg->k[5];
         if (!cam.has_depth_camera_info) {
             cam.has_depth_camera_info = true;
+            for (const auto& m : cam.held_depth) onDepthImage(cam, m);
+            cam.held_depth.clear();
             RCLCPP_INFO(this->get_logger(), "[%s] Depth (raw) intrinsics: fx=%.3f fy=%.3f cx=%.3f cy=%.3f",
                         cam.name.c_str(), cam.fx_depth, cam.fy_depth, cam.cx_depth, cam.cy_depth);
         }
@@ -1663,6 +1681,51 @@ private:
     // per-pixel loop would otherwise have applied — everything else is
     // shared via finishDepthCloud.
     static double stampSec(const builtin_interfaces::msg::Time& t) { return t.sec + t.nanosec * 1e-9; }
+
+    // depth_from_image: 16UC1 depth image -> the cloud the camera driver would publish (depth_optical_frame, invalid pixels left out)
+    void onDepthImage(CameraStream& cam, const sensor_msgs::msg::Image::ConstSharedPtr& img) {
+        if (!cam.has_depth_camera_info) {
+            cam.held_depth.push_back(img);
+            while (cam.held_depth.size() > 5) cam.held_depth.pop_front();
+            return;
+        }
+        if (img->encoding != "16UC1" && img->encoding != "mono16") {
+            RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 5000, "[%s] depth_from_image: encoding %s not handled",
+                                  cam.name.c_str(), img->encoding.c_str());
+            return;
+        }
+        const uint32_t st = static_cast<uint32_t>(cam.depth_image_stride);
+        auto out = std::make_shared<sensor_msgs::msg::PointCloud2>();
+        out->header = img->header;
+        out->fields.resize(3);
+        for (size_t i = 0; i < 3; ++i) {
+            out->fields[i].name = std::string(1, static_cast<char>('x' + i));
+            out->fields[i].offset = static_cast<uint32_t>(4 * i);
+            out->fields[i].datatype = sensor_msgs::msg::PointField::FLOAT32;
+            out->fields[i].count = 1;
+        }
+        out->is_bigendian = false;
+        out->is_dense = true;
+        out->point_step = 12;
+        out->height = 1;
+        out->data.resize(static_cast<size_t>((img->width + st - 1) / st) * ((img->height + st - 1) / st) * 12);
+        size_t n = 0;
+        for (uint32_t v = 0; v < img->height; v += st) {
+            const uint16_t* row = reinterpret_cast<const uint16_t*>(img->data.data() + static_cast<size_t>(v) * img->step);
+            for (uint32_t u = 0; u < img->width; u += st) {
+                if (!row[u]) continue;
+                const float z = static_cast<float>(static_cast<float>(row[u]) / static_cast<float>(depth_scale_));
+                const float p[3] = {static_cast<float>((static_cast<double>(u) - cam.cx_depth) * z / cam.fx_depth),
+                                    static_cast<float>((static_cast<double>(v) - cam.cy_depth) * z / cam.fy_depth), z};
+                std::memcpy(out->data.data() + 12 * n, p, 12);
+                ++n;
+            }
+        }
+        out->data.resize(12 * n);
+        out->width = static_cast<uint32_t>(n);
+        out->row_step = static_cast<uint32_t>(12 * n);
+        onNativeDepthArrival(cam, out);
+    }
 
     void onNativeDepthArrival(CameraStream& cam, const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg) {
         if (!depth_process_on_scan_trigger_) {

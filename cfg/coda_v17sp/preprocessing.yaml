@@ -11,6 +11,8 @@ preprocessing_node:
     yolo_leaf_sync_tol: 0.07  # coda_vjsy (not in base)
     yolo_leaf_sync: true  # coda_vjsy (not in base)
     yolo_scan_leaf: true  # v4 scan leaf
+    depth_from_image: true  # 25/12: the sensor's depth image, deprojected here (was: a 4-11 MB cloud built upstream, partly lost)
+    ground_grid_camera_min_age: 0.08  # 25/12: camera points of the scan before, chosen by stamp
     depth_pair_by_stamp: true  # 25/12: camera frame of a scan chosen from the stamps, not from the arrivals
     depth_cloud_reliable: true  # 25/12: no camera cloud lost
     yolo_scan_leaf_wait: 0.05  # v4 scan leaf
@@ -19,7 +21,7 @@ preprocessing_node:
     yolo_mask_reliable: true  # stall fix 3c5a4f8
     yolo_leaf_sync_own_mask: true  # stall fix 3c5a4f8
     camera_pose_at_stamp: true  # coda_vjsy (not in base)
-    stereo_camera: {"aligned_depth_transport": "zstd", "aligned_depth_cloud_topic": "/stereo_camera/camera/depth/color/points", "depth_max_value": 6.0}  # coda (not in base)
+    stereo_camera: {"aligned_depth_transport": "zstd", "aligned_depth_cloud_topic": "/stereo_camera/camera/depth/color/points", "depth_max_value": 6.0, "depth_image_stride": 2}  # coda (not in base)
     # -----------------------------------------------------------------------
     # Topics
     # -----------------------------------------------------------------------

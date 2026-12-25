@@ -39,6 +39,7 @@
 #include <unordered_map>
 #include <array>
 #include <chrono>
+#include <deque>
 #include <utility>
 #include <vector>
 
@@ -56,6 +57,9 @@ public:
         double band = 0.10;          // [m] surface = median of the returns within this band above the lowest valid one
         double grad_alpha = 0.5;     // gradient update gain along the growth direction
         double camera_max_age = 0.3; // [s] camera points older than this are not used for a scan
+        // [s] > 0: a scan uses the newest camera points taken at least this long before it, instead of the last that arrived:
+        // the map no longer depends on whether a cloud came just before or just after the scan. <= 0 = the last arrived
+        double camera_min_age = -1.0;
         // (1/12/2026, KITTI real time) false = unchanged. true: the per-scan points are bucketed into one flat array
         // (counting sort, stable) instead of one std::vector per window cell; surface() sorts each cell, so the
         // output is identical by construction. verify_flat: compute both and count differing cells (diagnosis only).
@@ -96,6 +100,13 @@ public:
     // Latest depth points of one camera, already in the global frame.
     void setCameraPoints(const std::string& cam, std::vector<Eigen::Vector3d> pts, double t) {
         std::lock_guard<std::mutex> lk(m_);
+        if (p_.camera_min_age > 0.0) {
+            auto& h = cam_hist_[cam];
+            if (!h.empty() && t < h.back().first - 1.0) h.clear();   // clock jumped back (bag loop)
+            h.emplace_back(t, std::move(pts));
+            while (h.size() > 6) h.pop_front();
+            return;
+        }
         cams_[cam] = std::make_pair(t, std::move(pts));
     }
 
@@ -148,6 +159,14 @@ private:
         };
         if (flat) keyed.reserve(lidar.size());
         for (const auto& q : lidar) add(q);
+        for (const auto& kv : cam_hist_) {
+            const auto& h = kv.second;
+            for (auto it = h.rbegin(); it != h.rend(); ++it)
+                if (t - it->first >= p_.camera_min_age) {
+                    if (t - it->first <= p_.camera_max_age) for (const auto& q : it->second) add(q);
+                    break;
+                }
+        }
         for (const auto& kv : cams_)
             if (t - kv.second.first <= p_.camera_max_age && kv.second.first - t <= p_.camera_max_age)
                 for (const auto& q : kv.second.second) add(q);
@@ -321,6 +340,7 @@ private:
         return std::hash<int64_t>()(k.first * 73856093LL) ^ std::hash<int64_t>()(k.second * 19349663LL); } };
     std::unordered_map<std::pair<int64_t, int64_t>, std::pair<double, double>, CellHash> mem_;
     std::unordered_map<std::string, std::pair<double, std::vector<Eigen::Vector3d>>> cams_;
+    std::map<std::string, std::deque<std::pair<double, std::vector<Eigen::Vector3d>>>> cam_hist_;   // camera_min_age > 0
     mutable std::mutex m_;
     std::vector<Eigen::Vector3d> flat_;
     mutable std::vector<double> surf_buf_;
