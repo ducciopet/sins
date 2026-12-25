@@ -288,6 +288,12 @@ public:
         // arrival) for the YOLO leaves stamped with ITS OWN stamp, and only for them (camera clouds already there are
         // fused, later ones are not waited for). 0 = paper-v2 behaviour (fusion_timeout_sec / late leaves).
         fusion_leaf_wait_sec_ = declare_parameter<double>("fusion_leaf_wait_sec", 0.0);
+        // fusion_camera_wait (default false = off): the CAMERA CLOUD (its clusters) of a scan is treated like the scan's leaves.
+        // Off: a scan is fused as soon as its leaves are there, with the camera cloud or without it, whichever came first, so
+        // the same recording gives different boxes from run to run; and a frame of the scan before, still within
+        // fusion_stamp_tolerance, keeps out the nearer frame that arrives later. On: the nearest frame wins, and the scan
+        // waits for it, never beyond fusion_leaf_wait_sec. Works only with fusion_leaf_wait_sec > 0.
+        fusion_camera_wait_ = declare_parameter<bool>("fusion_camera_wait", false);
         // true: a leaf whose detection touches the image border (field "edge") gives its class but never cuts: the
         // camera saw only part of the object, the LiDAR may see the rest outside the image
         fusion_edge_leaves_class_only_ = declare_parameter<bool>("fusion_edge_leaves_class_only", false);
@@ -474,6 +480,8 @@ private:
         rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_pub;
         rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub;
         rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr leaves_sub;
+        double cloud_seen = -1e9;   // wall-clock time of the last camera cloud
+        std::deque<double> periods;  // stamp differences of the last clouds [s]
         double leaves_seen = -1e9;  // wall-clock time of the last leaves message (a source only counts while it is alive)
     };
 
@@ -789,10 +797,23 @@ private:
         record(cam.name, *res);
         if (fusion_enabled_) {
             const double stamp = stampSec(cloud->header.stamp);
+            const auto prev = last_cam_.find(cam.name);
+            if (prev != last_cam_.end() && stamp - prev->second.first > 1e-3 && stamp - prev->second.first < 1.0) {
+                cam.periods.push_back(stamp - prev->second.first);
+                while (cam.periods.size() > 10) cam.periods.pop_front();
+            }
+            cam.cloud_seen = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
             last_cam_[cam.name] = {stamp, res};
             noteArrival(cam.name, stamp);
-            if (pending_.active && !pending_.cams.count(cam.name) && std::abs(stamp - pending_.stamp) <= fusion_stamp_tolerance_)
-                pending_.cams[cam.name] = res;
+            if (pending_.active && std::abs(stamp - pending_.stamp) <= fusion_stamp_tolerance_) {
+                const auto it = pending_.cam_stamp.find(cam.name);
+                const bool nearer = fusion_camera_wait_ && it != pending_.cam_stamp.end() &&
+                                    std::abs(stamp - pending_.stamp) < std::abs(it->second - pending_.stamp);
+                if (!pending_.cams.count(cam.name) || nearer) {
+                    pending_.cams[cam.name] = res;
+                    pending_.cam_stamp[cam.name] = stamp;
+                }
+            }
             tryFuse();
         }
         logStats();
@@ -911,6 +932,8 @@ private:
     bool fusion_late_leaves_motion_comp_{false};
     bool fusion_retro_leaves_{false};
     double fusion_leaf_wait_sec_{0.0};
+    bool fusion_camera_wait_{false};
+    size_t camera_wait_ticks_ = 0;   // checks that found the leaves there and a camera cloud still missing (diagnostic)
     bool fusion_edge_leaves_class_only_{false};
     bool yolo_refine_footprint_cut_{false};
     bool yolo_refine_rejoin_stacked_{false};
@@ -1020,6 +1043,14 @@ private:
                 const auto it = pending_.cam_stamp.find(kv.first + "_yolo");
                 if (it == pending_.cam_stamp.end() || std::abs(it->second - pending_.stamp) > 1e-3) { all = false; break; }
             }
+            if (fusion_camera_wait_ && all)
+                for (const auto& kv : cameras_) {
+                    if (!(wall - kv.second.cloud_seen < 1.0)) continue;   // no camera, or a dead one: not waited for
+                    // the nearest frame is here when the newest one is after the scan or less than half a period before it
+                    const auto it = last_cam_.find(kv.first);
+                    const double half = kv.second.periods.empty() ? 0.0 : 0.5 * *std::min_element(kv.second.periods.begin(), kv.second.periods.end());
+                    if (it == last_cam_.end() || it->second.first < pending_.stamp - half) { all = false; ++camera_wait_ticks_; break; }
+                }
             if (all || waited > fusion_leaf_wait_sec_) {
                 ++leaf_wait_ticks_; leaf_wait_missed_ += all ? 0 : 1; leaf_wait_ms_.push_back(1000.0 * waited);
                 if (leaf_wait_ms_.size() >= 100) {
@@ -1027,7 +1058,8 @@ private:
                     const double med = leaf_wait_ms_[50];
                     std::nth_element(leaf_wait_ms_.begin(), leaf_wait_ms_.begin() + 90, leaf_wait_ms_.end());
                     RCLCPP_INFO(get_logger(), "leaf wait: %zu scans, own-scan leaves missed %zu; waited median %.1f ms, p90 %.1f ms (last 100); "
-                                "edge leaves class-only %zu", leaf_wait_ticks_, leaf_wait_missed_, med, leaf_wait_ms_[90], edge_class_only_);
+                                "edge leaves class-only %zu; checks held back by a camera cloud %zu", leaf_wait_ticks_, leaf_wait_missed_, med,
+                                leaf_wait_ms_[90], edge_class_only_, camera_wait_ticks_);
                     leaf_wait_ms_.clear();
                 }
                 fuseAndPublish();

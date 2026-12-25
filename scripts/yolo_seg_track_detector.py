@@ -95,6 +95,7 @@ install destinations, not installed next to scripts/).
 
 import os
 import threading
+from collections import deque
 import time
 
 import cv2
@@ -104,7 +105,7 @@ import torch
 from ament_index_python.packages import get_package_share_directory
 from rclpy.node import Node
 from sensor_msgs.msg import Image, CompressedImage
-from std_msgs.msg import Float64
+from std_msgs.msg import Float64, Header
 from ultralytics import YOLO
 from vision_msgs.msg import BoundingBox2D, Detection2D, Detection2DArray, ObjectHypothesisWithPose
 
@@ -144,7 +145,7 @@ class _CameraContext:
     __slots__ = (
         'name', 'model', 'first_logged',
         'img_pub', 'img_compressed_pub', 'mask_pub', 'det_pub', 'time_pub',
-        'lock', 'new_frame_event', 'pending_img', 'pending_header', 'thread',
+        'lock', 'new_frame_event', 'pending', 'thread',
     )
 
     def __init__(self, name):
@@ -153,8 +154,7 @@ class _CameraContext:
         self.first_logged = False
         self.lock = threading.Lock()
         self.new_frame_event = threading.Event()
-        self.pending_img = None
-        self.pending_header = None
+        self.pending = deque()   # (image, header), oldest first; length bounded by pending_frames
         self.thread = None
 
 
@@ -207,6 +207,16 @@ class YoloSegTrackDetector(Node):
                 k, v = item.split(':', 1)
                 self.stamp_shift[k.strip()] = float(v)
         self._stage_ms = []
+        # warmup: run the model on test images BEFORE the image subscriptions exist. The first inference takes over a second
+        # (CUDA start-up, kernels compiled at first use) and so does the first image with many instances: every frame that
+        # arrived meanwhile was overwritten, 12 at each start and up to 8 more in a crowd (CODa, 25/12), and WHICH frame came
+        # next changed from run to run, with the ByteTrack ids after it. The ByteTrack state is reset afterwards. Default off.
+        self.warmup = bool(self.declare_parameter('warmup', False).value)
+        self.warmup_sizes = list(self.declare_parameter('warmup_sizes', ['1280x720', '1224x1024', '640x480']).value)
+        # pending_frames: images that may wait for the worker. 1 (default) = the newest overwrites the waiting one; with more,
+        # a short burst or one slow image loses none, and the wait stays bounded: when full, the oldest is dropped.
+        self.pending_frames = max(1, int(self.declare_parameter('pending_frames', 1).value))
+        self.dropped_frames = 0
         # true (default, existing behavior unchanged): model.track(),
         # persistent ids via self.tracker. false: plain model.predict(), no
         # tracker at all — no persist state, no tracker dependency, nothing
@@ -271,6 +281,9 @@ class YoloSegTrackDetector(Node):
                     "masks will be empty. Point weights_path at a *-seg.pt checkpoint."
                 )
 
+            if self.warmup:
+                self._warm_up(ctx)
+
             image_topic = self.image_topic_template.format(camera=name)
             # Same image_transport-mangled compressed-topic subscription as
             # yolov11_detector.py — see that file's comment for why (no
@@ -320,6 +333,29 @@ class YoloSegTrackDetector(Node):
                 target=self._worker_loop, args=(ctx,), name=f'yolo_worker_{ctx.name}', daemon=True)
             ctx.thread.start()
 
+    def _warm_up(self, ctx):
+        t0 = time.time()
+        try:
+            from ultralytics.utils import ASSETS
+            base = cv2.imread(str(ASSETS / 'bus.jpg'))
+        except Exception:
+            base = None
+        if base is None:
+            base = np.random.default_rng(0).integers(0, 255, (1080, 810, 3), dtype=np.uint8)
+        try:
+            for size in self.warmup_sizes:
+                w, h = (int(v) for v in size.split('x'))
+                for n in (1, 2, 3, 4):   # n x n copies: from a few instances to a crowd
+                    tile = cv2.resize(base, (max(1, w // n), max(1, h // n)))
+                    img = np.ascontiguousarray(np.tile(tile, (n, n, 1)))
+                    for _ in range(2):
+                        self.infer_and_annotate(ctx, img, Header())
+            for t in getattr(ctx.model.predictor, 'trackers', None) or []:
+                t.reset()
+            self.get_logger().info(f"[{ctx.name}] warm-up done in {time.time() - t0:.1f} s ({', '.join(self.warmup_sizes)})")
+        except Exception as e:
+            self.get_logger().warning(f"[{ctx.name}] warm-up failed, going on without it: {type(e).__name__}: {e}")
+
     def destroy_node(self):
         # Wake every worker (they're blocked on new_frame_event.wait())
         # so each notices _stop_event and exits, instead of leaking
@@ -349,8 +385,12 @@ class YoloSegTrackDetector(Node):
                 # pending_img — see file header for why that's correct
                 # ("freshest wins", not a queue).
                 with ctx.lock:
-                    ctx.pending_img = img
-                    ctx.pending_header = msg.header
+                    while len(ctx.pending) >= self.pending_frames:
+                        ctx.pending.popleft()
+                        self.dropped_frames += 1
+                        self.get_logger().info(f"[{ctx.name}] {self.dropped_frames} images dropped so far (worker busy)",
+                                               throttle_duration_sec=5.0)
+                    ctx.pending.append((img, msg.header))
                     ctx.new_frame_event.set()
 
                 if not ctx.first_logged:
@@ -372,10 +412,9 @@ class YoloSegTrackDetector(Node):
             if not ctx.new_frame_event.wait(timeout=1.0):
                 continue  # plain timeout check for _stop_event; loop again
             with ctx.lock:
-                img = ctx.pending_img
-                header = ctx.pending_header
-                ctx.pending_img = None
-                ctx.new_frame_event.clear()
+                img, header = ctx.pending.popleft() if ctx.pending else (None, None)
+                if not ctx.pending:
+                    ctx.new_frame_event.clear()
             if img is None or self._stop_event.is_set():
                 continue
             self._process_frame(ctx, img, header)

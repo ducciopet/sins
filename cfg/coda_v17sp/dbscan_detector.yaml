@@ -105,6 +105,7 @@ dbscan_detector_node:
     fusion_nested_multi_child: leaves # parent with >=2 disjoint children: "leaves" = replace it by them (over-merged cluster), "absorb" = merge all
     fusion_timeout_sec: 0.0  # coda_vjsye2i2pcar1lccbma_v2 (base: 0.05)  # coda_vjsy (base: 0.12)          # [s] publish the fused tick even if a camera never arrived
     fusion_leaf_wait_sec: 0.06  # v4 scan leaf: wait only for the own-scan leaves
+    fusion_camera_wait: true  # 25/12: the scan's nearest camera cloud is waited for too, same limit
     fusion_edge_leaves_class_only: true  # v4 scan leaf
     yolo_class_names_path: cfg/coco.names   # same file preprocessing_node loads, to decode a leaf's class_idx back into a name
     marker_lifetime_sec: 0.0          # box markers stay in rviz until replaced (0), so a paused/stopped bag keeps them on screen
