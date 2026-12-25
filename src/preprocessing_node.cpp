@@ -496,6 +496,11 @@ public:
         // stopped arriving for seconds while the detections kept coming (the leaves of those frames are then lost).
         // Default false = paper-v2.
         yolo_mask_reliable_ = this->declare_parameter("yolo_mask_reliable", false);
+        // depth_cloud_reliable: the cameras' native depth clouds are received with reliable QoS. A dense stereo cloud is about
+        // 10 MB, i.e. many packets: best effort loses the whole cloud with one packet. A retransmitted cloud can arrive one
+        // scan late. Not tried in complete runs. Needs a RELIABLE publisher: with a best
+        // effort one no cloud arrives at all. false (default) = previous behaviour.
+        depth_cloud_reliable_ = this->declare_parameter("depth_cloud_reliable", false);
         // semantic leaves also for a camera fed by an aligned-depth IMAGE (processAlignedDepth); before, only the
         // native-cloud path built them, so such a camera never produced any (default false = previous behaviour)
         yolo_leaf_aligned_path_ = this->declare_parameter("yolo_leaf_aligned_path", false);
@@ -993,6 +998,7 @@ private:
     double yolo_leaf_sync_tol_{0.07};
     bool yolo_leaf_sync_own_mask_{false};
     bool yolo_mask_reliable_{false};
+    bool depth_cloud_reliable_{false};
     std::deque<std::pair<double, Eigen::Matrix4d>> pose_hist_;   // (stamp, T_global_base) of the last LiDAR-synced poses
 
     // T_global_base at time t (camera_pose_at_stamp): interpolation between the two bracketing LiDAR-synced poses
@@ -1087,7 +1093,7 @@ private:
             // Native point cloud already deprojected upstream — no image to
             // decode or deproject on our side.
             cam->sub_aligned_depth_cloud = this->create_subscription<sensor_msgs::msg::PointCloud2>(
-                cam->aligned_depth_cloud_topic, rclcpp::SensorDataQoS(),
+                cam->aligned_depth_cloud_topic, depth_cloud_reliable_ ? rclcpp::QoS(5).reliable() : rclcpp::SensorDataQoS(),
                 [this, cam](const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg) { onNativeDepthArrival(*cam, msg); });
             // camera_info is still needed ONLY to project native points onto
             // a 2D segmentation mask (semantic ground, see onNativeDepthCloud)

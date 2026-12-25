@@ -180,7 +180,13 @@ public:
         // random_seed >= 0: fixed seed for the random sampling (RANSAC, subsampling), so that two replays of the same bag
         // draw the same samples (19/11: identical laptop runs differed by up to 18 MOTA points); < 0 = seeded from the
         // OS at every start (the behaviour so far)
-        if (const int seed = static_cast<int>(this->declare_parameter("random_seed", -1)); seed >= 0) rng_.seed(static_cast<unsigned>(seed));
+        if (const int seed = static_cast<int>(this->declare_parameter("random_seed", -1)); seed >= 0) { rng_.seed(static_cast<unsigned>(seed)); draw_seed_ = static_cast<uint64_t>(seed); }
+        // sampling_by_position: RANSAC draws its points by a hash of (their position, the message's stamp, the seed) instead
+        // of by their index in the list with one generator for the whole run. With the generator, a point more or a camera
+        // message processed before or after the LiDAR one shifts every later draw, so two runs of the same bag find different
+        // walls; here it changes only the draws that touch that point. Same number of hypotheses, first points without
+        // repetition. false (default) = previous behaviour.
+        sampling_by_position_ = this->declare_parameter("sampling_by_position", false);
         lidar_frame_ = this->declare_parameter("lidar_frame", std::string("velodyne"));
         base_frame_ = this->declare_parameter("base_frame", std::string("base_link"));
         global_frame_ = this->declare_parameter("global_frame", std::string("odom"));
@@ -753,6 +759,31 @@ private:
         return plane;
     }
 
+    // ---- sampling_by_position ----
+    static uint64_t mix(uint64_t x) {   // splitmix64 finalizer
+        x += 0x9E3779B97F4A7C15ULL;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+        return x ^ (x >> 31);
+    }
+    // draws of one message: source = 0 LiDAR walls, 1 LiDAR floor, 2+i camera i
+    void startDraws(const builtin_interfaces::msg::Time& stamp, uint64_t source) {
+        draw_salt_ = mix(mix(static_cast<uint64_t>(stamp.sec) * 1000000000ULL + stamp.nanosec) ^ mix(draw_seed_ * 64 + source));
+    }
+    uint64_t pointKey(const Eigen::Vector3d& p) const {   // position to the millimetre
+        uint64_t k = draw_salt_;
+        for (int i = 0; i < 3; ++i) k = mix(k ^ static_cast<uint64_t>(std::llround(p(i) * 1000.0)));
+        return k;
+    }
+    // the (at most) n points of idx with the smallest key, in key order: the first points of the hypotheses
+    static std::vector<int> firstByKey(std::vector<int> idx, const std::vector<uint64_t>& key, int n) {
+        const auto less = [&key](int a, int b) { return key[a] != key[b] ? key[a] < key[b] : a < b; };
+        const size_t m = std::min(idx.size(), static_cast<size_t>(std::max(0, n)));
+        std::partial_sort(idx.begin(), idx.begin() + static_cast<std::ptrdiff_t>(m), idx.end(), less);
+        idx.resize(m);
+        return idx;
+    }
+
     bool ransacOnePlane(std::vector<Eigen::Vector3d>& pts, PlaneModel& best_plane,
                          std::vector<Eigen::Vector3d>& out_inliers) {
         const int n = static_cast<int>(pts.size());
@@ -763,9 +794,33 @@ private:
         std::vector<int> best_inlier_idx;
 
         std::vector<int> local;
+        std::vector<uint64_t> key;
+        std::vector<int> first;
+        if (sampling_by_position_) {
+            key.reserve(pts.size());
+            for (const auto& q : pts) key.push_back(pointKey(q));
+            std::vector<int> all(pts.size());
+            std::iota(all.begin(), all.end(), 0);
+            first = firstByKey(std::move(all), key, ransac_max_iterations_);
+        }
         for (int iter = 0; iter < ransac_max_iterations_; ++iter) {
-            int i0 = dist(rng_), i1, i2;
-            if (ransac_local_radius_ > 0.0) {
+            int i0, i1, i2;
+            if (sampling_by_position_) {
+                // first point: by key; the other two: the two smallest keys, mixed with the first's, around it
+                i0 = first[static_cast<size_t>(iter) % first.size()];
+                const uint64_t h0 = mix(key[i0] + static_cast<uint64_t>(iter) / first.size());
+                const double r2 = ransac_local_radius_ > 0.0 ? ransac_local_radius_ * ransac_local_radius_
+                                                             : std::numeric_limits<double>::infinity();
+                uint64_t k1 = std::numeric_limits<uint64_t>::max(), k2 = k1;
+                i1 = i2 = -1;
+                for (int j = 0; j < n; ++j) {
+                    if (j == i0 || (pts[j] - pts[i0]).squaredNorm() > r2) continue;
+                    const uint64_t k = mix(key[j] ^ h0);
+                    if (i1 < 0 || k < k1) { i2 = i1; k2 = k1; i1 = j; k1 = k; }
+                    else if (i2 < 0 || k < k2) { i2 = j; k2 = k; }
+                }
+                if (i2 < 0) continue;
+            } else if (i0 = dist(rng_); ransac_local_radius_ > 0.0) {
                 // Localized sampling: the other two points come from the neighbourhood of the first one. With
                 // uniform triples a plane holding ~10% of the points is hit with probability ~0.1^3 per iteration,
                 // so 80 iterations almost never find a partition; a triple drawn inside a small ball lies on the
@@ -962,6 +1017,11 @@ private:
             double t_lo, t_hi;
         };
         std::vector<Wall2D> found;
+        std::vector<uint64_t> key;
+        if (sampling_by_position_) {
+            key.reserve(pts.size());
+            for (const auto& q : pts) key.push_back(pointKey(q));
+        }
 
         for (int round = 0; round < 3 * max_planes_ && accepted < max_planes_; ++round) {
             if (static_cast<int>(remaining) < ransac_min_inliers_) break;
@@ -974,8 +1034,10 @@ private:
             int best_count = 0;
             Eigen::Vector2d best_p0, best_nrm;
             std::vector<int> local;
+            const std::vector<int> first = sampling_by_position_ ? firstByKey(idx, key, wall2d_iterations_) : std::vector<int>();
             for (int it = 0; it < wall2d_iterations_; ++it) {
-                const Eigen::Vector2d p0 = uv[idx[pick(rng_)]];
+                const int i0 = sampling_by_position_ ? first[static_cast<size_t>(it) % first.size()] : idx[pick(rng_)];
+                const Eigen::Vector2d p0 = uv[i0];
                 local.clear();
                 for (int j : idx) {
                     const double d = (uv[j] - p0).norm();
@@ -983,7 +1045,16 @@ private:
                 }
                 if (local.empty()) continue;
                 std::uniform_int_distribution<int> ld(0, static_cast<int>(local.size()) - 1);
-                const Eigen::Vector2d dir = (uv[local[ld(rng_)]] - p0).normalized();
+                int i1;
+                if (sampling_by_position_) {     // second point: the smallest key, mixed with the first's, among the near ones
+                    const uint64_t h0 = mix(key[i0] + static_cast<uint64_t>(it) / first.size());
+                    i1 = local.front();
+                    uint64_t k1 = mix(key[i1] ^ h0);
+                    for (int j : local) if (const uint64_t k = mix(key[j] ^ h0); k < k1) { k1 = k; i1 = j; }
+                } else {
+                    i1 = local[ld(rng_)];
+                }
+                const Eigen::Vector2d dir = (uv[i1] - p0).normalized();
                 const Eigen::Vector2d nrm(-dir.y(), dir.x());
                 if (!isAxisAligned(e1 * nrm.x() + e2 * nrm.y())) continue;  // walls only parallel/perpendicular to the robot
                 int count = 0;
@@ -1269,6 +1340,7 @@ private:
         // onCameraVoxelized's own call.
         runGseg3d(pts, T_global_lidar, msg->header.stamp, pub_gseg3d_lidar_ground_, pub_gseg3d_lidar_non_ground_);
 
+        startDraws(msg->header.stamp, 0);
         DetectionResult det = (lidar_wall_mode_ == "ransac2d")
             ? detectWalls2D(std::move(pts), T_global_lidar)
             : detectFromSensorPoints(std::move(pts), T_global_lidar, /*detect_walls=*/true, /*detect_floor=*/false);
@@ -1377,6 +1449,9 @@ private:
         // doesn't consume/move them.
         runGseg3d(pts, T_global_cam, msg->header.stamp, cam.pub_gseg3d_ground, cam.pub_gseg3d_non_ground);
 
+        uint64_t source = 2;
+        for (const auto& c : cameras_) { if (c.get() == &cam) break; ++source; }
+        startDraws(msg->header.stamp, source);
         DetectionResult det = detectFromSensorPoints(std::move(pts), T_global_cam, /*detect_walls=*/false,
                                                      /*detect_floor=*/floor_source_ == "camera");
         publishGlobalPoints(cam.pub_floor_points, det.floor_points_global, msg->header.stamp);
@@ -1410,6 +1485,7 @@ private:
         const size_t n_pts = pts.size();
         if (n_pts >= 3) {
             const Eigen::Isometry3d T_global_lidar = toIsometry(poseAt(msg->header.stamp) * T_base_lidar_);
+            startDraws(msg->header.stamp, 1);
             DetectionResult det = detectFromSensorPoints(std::move(pts), T_global_lidar, /*detect_walls=*/false,
                                                          /*detect_floor=*/true);
             publishGlobalPoints(lidar_floor_->pub_floor_points, det.floor_points_global, msg->header.stamp);
@@ -1737,6 +1813,8 @@ private:
     WallBBoxRegistry::Ptr wall_registry_;
 
     std::mt19937 rng_;
+    bool sampling_by_position_{false};
+    uint64_t draw_seed_{0}, draw_salt_{0};
 };
 
 int main(int argc, char** argv) {
