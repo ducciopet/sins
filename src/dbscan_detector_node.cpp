@@ -58,6 +58,8 @@
 #include <string>
 #include <vector>
 
+#include "sins/stamp_history.hpp"
+#include <map>
 #include "sins/box_fusion.hpp"
 #include "sins/cluster_obb.hpp"
 
@@ -330,6 +332,10 @@ public:
             for (size_t i = 0; i < std::min(cls.size(), len.size()); ++i) yolo_refine_cut_gate_max_len_[cls[i]] = len[i];
         }
         tracks_topic_ = declare_parameter<std::string>("tracks_topic", "/sins/tracker/tracks");
+        // state_at_stamp (default false = off: what arrived last): the robot position used for a cloud or a scan is the last one at or
+        // before its stamp. static_structures_min_age [s] (default -1 = off): same for the floors, see preprocessing.
+        state_at_stamp_ = declare_parameter<bool>("state_at_stamp", false);
+        static_min_age_ = declare_parameter<double>("static_structures_min_age", -1.0);
         // true: a refining leaf (iou association) also absorbs the OTHER unclaimed fused objects that lie inside it
         // (>= camera_min_points and >= yolo_refine_merge_min_inside of their points within the leaf box + margin)
         // before the cut — a car the LiDAR sees in pieces (glass, dark paint, ring gaps) that one YOLO mask covers.
@@ -448,7 +454,9 @@ public:
         }
         odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
             odom_topic_, rclcpp::QoS(10), [this](const nav_msgs::msg::Odometry::ConstSharedPtr msg) {
-                origin_ = Eigen::Vector3d(msg->pose.pose.position.x, msg->pose.pose.position.y, msg->pose.pose.position.z);
+                const Eigen::Vector3d p(msg->pose.pose.position.x, msg->pose.pose.position.y, msg->pose.pose.position.z);
+                if (state_at_stamp_) origin_hist_.push(stampSec(msg->header.stamp), p);
+                else origin_ = p;
             });
         wall_markers_sub_ = create_subscription<visualization_msgs::msg::MarkerArray>(
             "/sins/static_structures/wall_markers", rclcpp::QoS(10),
@@ -499,7 +507,25 @@ private:
             if (n.z() < 0.0) n = -n;
             planes.push_back({Eigen::Vector3d(m.pose.position.x, m.pose.position.y, m.pose.position.z), n});
         }
+        if (static_min_age_ > 0.0) {
+            size_t k = 0;
+            for (const auto& m : msg->markers)
+                if (m.ns == "floor" && m.action == visualization_msgs::msg::Marker::ADD) floor_hist_[m.id].push(stampSec(m.header.stamp), planes[k++]);
+            return;
+        }
         if (!planes.empty()) floor_planes_ = std::move(planes);
+    }
+
+    // state_at_stamp / static_structures_min_age: robot position and floors for data taken at t
+    void selectState(double t) {
+        if (state_at_stamp_)
+            if (const auto* p = origin_hist_.at(t, 0.0)) origin_ = *p;
+        if (static_min_age_ > 0.0) {
+            std::vector<FloorPlane> f;
+            for (const auto& kv : floor_hist_)
+                if (const auto* q = kv.second.at(t, static_min_age_)) f.push_back(*q);
+            if (!f.empty()) floor_planes_ = std::move(f);
+        }
     }
 
     static double stampSec(const builtin_interfaces::msg::Time& t) { return t.sec + t.nanosec * 1e-9; }
@@ -789,6 +815,7 @@ private:
     }
 
     void onCameraCloud(Camera& cam, int color_idx, const sensor_msgs::msg::PointCloud2::ConstSharedPtr& cloud) {
+        selectState(stampSec(cloud->header.stamp));
         EpsRange eps = camera_eps_;
         eps.near *= cam.eps_scale;
         eps.far *= cam.eps_scale;
@@ -900,6 +927,7 @@ private:
             RCLCPP_INFO(get_logger(), "dbscan csr verify: %ld calls, %ld mismatching (total) | mean per call: reference %.2f ms, fast %.2f ms",
                         c, st.mismatches.load(), c ? st.ref_us.load() / 1000.0 / c : 0.0, c ? st.fast_us.load() / 1000.0 / c : 0.0);
         }
+        selectState(stampSec(lidar->header.stamp));
         auto res = std::make_shared<SourceResult>(cluster(lidar, lidar_eps_, lidar_min_points_, origin_, yaw_only_, max_extent_,
                                                           max_volume_, min_volume_, floor_planes_, split_));
         lidar_pub_->publish(toDetections("lidar", res->boxes, lidar->header));
@@ -1438,6 +1466,7 @@ private:
     }
 
     void fuseAndPublish() {
+        selectState(pending_.stamp);
         for (const auto& [name, st] : pending_.cam_stamp)
             if (isLeafSource(name)) {
                 auto& u = leaf_used_stamp_[name];
@@ -2354,6 +2383,10 @@ private:
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr lidar_sub_;
     rclcpp::Subscription<visualization_msgs::msg::MarkerArray>::SharedPtr wall_markers_sub_;
     std::vector<FloorPlane> floor_planes_;
+    bool state_at_stamp_{false};
+    double static_min_age_{-1.0};
+    sins::StampHistory<Eigen::Vector3d> origin_hist_{128};
+    std::map<int, sins::StampHistory<FloorPlane>> floor_hist_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_markers_;
     rclcpp::Publisher<vision_msgs::msg::Detection3DArray>::SharedPtr lidar_pub_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr lidar_cloud_pub_;

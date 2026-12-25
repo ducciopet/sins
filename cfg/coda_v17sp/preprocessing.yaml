@@ -11,6 +11,7 @@ preprocessing_node:
     yolo_leaf_sync_tol: 0.07  # coda_vjsy (not in base)
     yolo_leaf_sync: true  # coda_vjsy (not in base)
     yolo_scan_leaf: true  # v4 scan leaf
+    static_structures_min_age: 0.08  # 26/12: walls and floors of the scan before, chosen by stamp
     depth_from_image: true  # 25/12: the sensor's depth image, deprojected here (was: a 4-11 MB cloud built upstream, partly lost)
     ground_grid_camera_min_age: 0.08  # 25/12: camera points of the scan before, chosen by stamp
     depth_pair_by_stamp: true  # 25/12: camera frame of a scan chosen from the stamps, not from the arrivals

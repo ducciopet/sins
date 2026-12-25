@@ -224,6 +224,8 @@
 #include <vector>
 #include <memory>
 #include "sins/ground_grid.hpp"
+#include "sins/stamp_history.hpp"
+#include <map>
 #include "sins/range_image.hpp"
 
 class PreprocessingNode : public rclcpp::Node {
@@ -497,6 +499,9 @@ public:
         // stopped arriving for seconds while the detections kept coming (the leaves of those frames are then lost).
         // Default false = paper-v2.
         yolo_mask_reliable_ = this->declare_parameter("yolo_mask_reliable", false);
+        // static_structures_min_age [s] (default -1 = off: the walls/floors that arrived last): a cloud is cropped with the newest walls
+        // and floors taken at least this long before it. Needs marker_data_stamp in static_structures.
+        static_min_age_ = this->declare_parameter("static_structures_min_age", -1.0);
         // depth_pair_by_stamp (default false = off): the camera frame of a scan is chosen from the STAMPS alone. Off: from the
         // frames that happen to have arrived; with depth_trigger_early the same scan took the frame before it, or the nearer
         // one after it, depending on which message came first. On: the frames are looked at in stamp order and the first one
@@ -993,6 +998,9 @@ private:
     };
     std::vector<WallModel> wall_planes_global_;
     std::vector<PlaneModel> floor_planes_global_;
+    double static_min_age_{-1.0};
+    sins::StampHistory<std::vector<WallModel>> wall_hist_;
+    std::map<int, sins::StampHistory<PlaneModel>> floor_hist_;   // by marker id = one per floor source
 
     // ---- Cached static transform (base_frame -> lidar_frame), see the
     // file-level comment: looked up once over TF, not per callback. ----
@@ -1375,6 +1383,17 @@ private:
             }
         }
 
+        if (static_min_age_ > 0.0) {   // chosen by stamp in selectStatic
+            size_t k = 0;
+            for (const auto& m : msg->markers) {
+                if (m.action == visualization_msgs::msg::Marker::DELETEALL) {
+                    if (stampSec(m.header.stamp) > 0.0) wall_hist_.push(stampSec(m.header.stamp), new_walls);
+                } else if (m.ns == "floor") {
+                    floor_hist_[m.id].push(stampSec(m.header.stamp), new_floors[k++]);
+                }
+            }
+            return;
+        }
         wall_planes_global_ = std::move(new_walls);
         // Only overwrite on an actual non-empty floor set — never revert to
         // the ground_height_ bootstrap just because a given publish
@@ -1383,6 +1402,17 @@ private:
         if (!new_floors.empty()) {
             floor_planes_global_ = std::move(new_floors);
         }
+    }
+
+    // static_structures_min_age: the walls and floors for a cloud taken at t
+    void selectStatic(double t) {
+        if (static_min_age_ <= 0.0) return;
+        const auto* w = wall_hist_.at(t, static_min_age_);
+        if (w) wall_planes_global_ = *w; else wall_planes_global_.clear();
+        std::vector<PlaneModel> floors;
+        for (const auto& kv : floor_hist_)
+            if (const auto* f = kv.second.at(t, static_min_age_)) floors.push_back(*f);
+        if (!floors.empty()) floor_planes_global_ = std::move(floors);
     }
 
     void onDepthCameraInfo(CameraStream& cam, const sensor_msgs::msg::CameraInfo::ConstSharedPtr& msg) {
@@ -2610,6 +2640,7 @@ private:
     void onNativeDepthCloud(CameraStream& cam, const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg) {
         // timing diagnostic: how old the frame is when its processing starts, and how long the processing takes
         const double t_in = (this->now() - rclcpp::Time(msg->header.stamp)).seconds() * 1000.0;
+        selectStatic(stampSec(msg->header.stamp));
         const auto t0 = std::chrono::steady_clock::now();
         struct Done {
             PreprocessingNode* n; CameraStream& c; double in; std::chrono::steady_clock::time_point t0; size_t pts;
@@ -2773,6 +2804,7 @@ private:
     void finishDepthCloud(CameraStream& cam, pcl::PointCloud<pcl::PointXYZ>& cloud,
                            const builtin_interfaces::msg::Time& stamp, const std::string& frame_id,
                            bool is_native_depth_frame) {
+        selectStatic(stampSec(stamp));
         cloud.width = static_cast<uint32_t>(cloud.points.size());
         cloud.height = 1;
 
@@ -2913,6 +2945,7 @@ private:
             lidar_age_ms_.clear();
         }
         pub_scan_trigger_->publish(lidar_msg->header);
+        selectStatic(stampSec(lidar_msg->header.stamp));
         // the camera frames waiting for this scan are processed AFTER the LiDAR cloud is published (on every exit
         // of this callback): run first, a frame already here put its whole depth processing (40-60 ms for a dense
         // stereo cloud) in front of the LiDAR, and the camera crop used the previous scan's ground and leaf cloud

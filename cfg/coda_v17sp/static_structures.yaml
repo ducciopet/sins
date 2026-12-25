@@ -2,6 +2,7 @@ static_structures_node:
   ros__parameters:
     sampling_by_position: true   # RANSAC points picked by a hash of position + stamp + seed (sins da11ee3)
     random_seed: 1  # coda_vjsye2i2pcar1 (not in base)
+    marker_data_stamp: true  # 26/12: walls and floors carry the stamp of their cloud
     pose_at_stamp: true  # coda_vjsy (not in base)
     # -----------------------------------------------------------------------
     # Topics / frames — camera_names/camera_frame_names MUST match

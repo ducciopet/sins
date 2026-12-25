@@ -296,6 +296,10 @@ public:
         // work; floor_ema_alpha should be scaled by the same factor to keep
         // the same smoothing time constant.
         camera_process_hz_ = this->declare_parameter("camera_process_hz", 0.0);
+        // marker_data_stamp (default false = off): walls and floors are published with the stamp of the cloud they come from (walls and
+        // the DELETEALL: last LiDAR scan; each floor: its own source's last cloud) instead of the time of publication, so the nodes
+        // that use them can choose by stamp (static_structures_min_age).
+        marker_data_stamp_ = this->declare_parameter("marker_data_stamp", false);
         gseg3d_enabled_ = this->declare_parameter("gseg3d_enabled", true);
         gseg3d_config_.cellSizeX = this->declare_parameter("gseg3d_cell_size_xy", 1.0);
         gseg3d_config_.cellSizeY = gseg3d_config_.cellSizeX;
@@ -460,6 +464,7 @@ private:
         // flat at ground_height in the ctor, same "keep the last estimate,
         // never revert to the bootstrap" idea the old single-plane version
         // used, just duplicated per camera instead of shared.
+        builtin_interfaces::msg::Time floor_data_stamp;   // marker_data_stamp
         bool has_floor_estimate{false};
         PlaneModel floor_plane_global;
         double last_processed_stamp{-1e9};
@@ -1345,6 +1350,7 @@ private:
             ? detectWalls2D(std::move(pts), T_global_lidar)
             : detectFromSensorPoints(std::move(pts), T_global_lidar, /*detect_walls=*/true, /*detect_floor=*/false);
         publishGlobalPoints(pub_wall_points_, det.wall_points_global, msg->header.stamp);
+        walls_data_stamp_ = msg->header.stamp;
         mergeDetection(det, /*floor_source=*/nullptr);
     }
 
@@ -1455,6 +1461,7 @@ private:
         DetectionResult det = detectFromSensorPoints(std::move(pts), T_global_cam, /*detect_walls=*/false,
                                                      /*detect_floor=*/floor_source_ == "camera");
         publishGlobalPoints(cam.pub_floor_points, det.floor_points_global, msg->header.stamp);
+        cam.floor_data_stamp = msg->header.stamp;
         mergeDetection(det, /*floor_source=*/&cam);
     }
 
@@ -1489,6 +1496,7 @@ private:
             DetectionResult det = detectFromSensorPoints(std::move(pts), T_global_lidar, /*detect_walls=*/false,
                                                          /*detect_floor=*/true);
             publishGlobalPoints(lidar_floor_->pub_floor_points, det.floor_points_global, msg->header.stamp);
+            lidar_floor_->floor_data_stamp = msg->header.stamp;
             if (det.floor_found) ++floor_lidar_found_;
             mergeDetection(det, lidar_floor_.get());
         }
@@ -1647,7 +1655,7 @@ private:
 
     void publishMarkers() {
         visualization_msgs::msg::MarkerArray markers;
-        const auto stamp = this->now();
+        const builtin_interfaces::msg::Time stamp = marker_data_stamp_ ? walls_data_stamp_ : builtin_interfaces::msg::Time(this->now());
 
         visualization_msgs::msg::Marker del;
         del.header.frame_id = global_frame_;
@@ -1702,7 +1710,7 @@ private:
 
             visualization_msgs::msg::Marker floor;
             floor.header.frame_id = global_frame_;
-            floor.header.stamp = stamp;
+            floor.header.stamp = marker_data_stamp_ ? cam.floor_data_stamp : stamp;
             floor.ns = "floor";
             floor.id = static_cast<int>(i);
             floor.type = visualization_msgs::msg::Marker::CUBE;
@@ -1770,6 +1778,8 @@ private:
     // state to CameraSource.
     bool gseg3d_enabled_{true};
     double camera_process_hz_{0.0};
+    bool marker_data_stamp_{false};
+    builtin_interfaces::msg::Time walls_data_stamp_;
     ground_segmentation::GridConfig gseg3d_config_;
 
     std::vector<std::string> camera_names_;
