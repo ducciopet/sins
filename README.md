@@ -9,6 +9,18 @@ stage at a time. `jo_detector` is untouched and stays the deployed
 package (referenced in `docker/Dockerfile`, `run_detector.launch.py`, etc.)
 until a given stage here is proven out and ready to take over.
 
+## Transport (Cyclone DDS)
+
+- **Receive buffer.** `run_detector.launch.py` asks for 4 MB instead of Cyclone's 1 MiB: a dense stereo cloud is about 10 MB
+  and with the default the camera can stay dead for a whole run. The kernel must allow it:
+  `sudo sysctl -w net.core.rmem_max=4194304`.
+- **All nodes on one machine: use the loopback interface.** With no interface given Cyclone binds to the first network
+  interface, even with `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`; when that link (e.g. the Wi-Fi) drops, all the nodes stop
+  talking to each other. Start every node, drivers included, with
+  `CYCLONEDDS_URI=file://$(ros2 pkg prefix sins)/share/sins/cfg/cyclonedds_local.xml` and
+  `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`; or launch SINS with `dds_local_only:=true` if the other nodes are already on the
+  loopback. Not for drivers that run on another machine.
+
 ## Phase plan
 
 1. **Preprocessing** (current) — depth/lidar ingestion and cleanup.

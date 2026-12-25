@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!-- Cyclone DDS for a robot or PC where every ROS node runs on the same machine: loopback only, so a Wi-Fi or cable that drops
+     does not stop the nodes from talking to each other; 4 MB receive buffer (needs net.core.rmem_max >= 4194304), larger than
+     the 1 MiB default that loses dense camera clouds. Use it in EVERY shell that starts a node:
+     export CYCLONEDDS_URI=file://<path of this file> ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST -->
+<CycloneDDS>
+  <Domain id="any">
+    <General><Interfaces><NetworkInterface name="lo"/></Interfaces></General>
+    <Internal><SocketReceiveBufferSize max="4MB"/></Internal>
+  </Domain>
+</CycloneDDS>

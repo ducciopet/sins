@@ -35,7 +35,7 @@ import os
 import yaml
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction, SetEnvironmentVariable
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
@@ -600,6 +600,36 @@ def _launch_setup(context, *args, **kwargs):
     return actions
 
 
+def _dds_setup(context, *args, **kwargs):
+    """Cyclone DDS settings of the nodes started here. A CYCLONEDDS_URI already in the environment is kept and wins.
+
+    - Receive buffer: Cyclone asks for 1 MiB by default, less than one dense camera cloud (~10 MB): the camera could stay
+      dead for a whole run. 4 MB are asked for here ("max", so a kernel that grants less only gets a warning below).
+    - dds_local_only: with no interface given, Cyclone binds to the first network interface (e.g. the Wi-Fi) even when every
+      node runs on this machine; if that link drops, its address goes away and all the nodes stop talking to each other.
+      true = loopback only. EVERY node that exchanges messages with SINS (drivers, bag player, odometry) must then use it
+      too: cfg/cyclonedds_local.xml, see the README. Default false, because a driver on another machine would not be heard.
+    """
+    if os.environ.get('RMW_IMPLEMENTATION', '') != 'rmw_cyclonedds_cpp':
+        return []
+    general = ''
+    if LaunchConfiguration('dds_local_only').perform(context) == 'true':
+        general = '<General><Interfaces><NetworkInterface name="lo"/></Interfaces></General>'
+    uri = ('<CycloneDDS><Domain id="any">' + general +
+           '<Internal><SocketReceiveBufferSize max="4MB"/></Internal></Domain></CycloneDDS>')
+    user = os.environ.get('CYCLONEDDS_URI', '').strip()
+    actions = [SetEnvironmentVariable('CYCLONEDDS_URI', uri + (',' + user if user else ''))]
+    try:
+        with open('/proc/sys/net/core/rmem_max', 'r', encoding='utf-8') as f:
+            rmem = int(f.read())
+        if rmem < 4 * 1024 * 1024:
+            actions.append(LogInfo(msg=f'[sins] net.core.rmem_max is {rmem}: dense camera clouds may be lost. '
+                                       'Run: sudo sysctl -w net.core.rmem_max=4194304'))
+    except (OSError, ValueError):
+        pass
+    return actions
+
+
 def generate_launch_description():
     # Defaults below all target bags/20260910_124939_validation_lab — the
     # only thing this package has actually been run against so far (v2 isn't
@@ -791,5 +821,8 @@ def generate_launch_description():
         aligned_depth_transport_arg,
         depth_transport_arg,
         camera_depth_intrinsics_arg,
+        DeclareLaunchArgument('dds_local_only', default_value='false',
+                              description='Cyclone DDS on the loopback interface only; see _dds_setup and the README'),
+        OpaqueFunction(function=_dds_setup),
         OpaqueFunction(function=_launch_setup),
     ])
