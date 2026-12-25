@@ -11,6 +11,7 @@ preprocessing_node:
     yolo_leaf_sync_tol: 0.07  # coda_vjsy (not in base)
     yolo_leaf_sync: true  # coda_vjsy (not in base)
     yolo_scan_leaf: true  # v4 scan leaf
+    depth_pair_by_stamp: true  # 25/12: camera frame of a scan chosen from the stamps, not from the arrivals
     depth_cloud_reliable: true  # 25/12: no camera cloud lost
     yolo_scan_leaf_wait: 0.05  # v4 scan leaf
     yolo_scan_leaf_tol: 0.06  # v4 scan leaf

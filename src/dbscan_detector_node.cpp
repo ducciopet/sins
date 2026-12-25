@@ -294,6 +294,9 @@ public:
         // fusion_stamp_tolerance, keeps out the nearer frame that arrives later. On: the nearest frame wins, and the scan
         // waits for it, never beyond fusion_leaf_wait_sec. Works only with fusion_leaf_wait_sec > 0.
         fusion_camera_wait_ = declare_parameter<bool>("fusion_camera_wait", false);
+        // fusion_camera_max_ahead [s] (with fusion_camera_wait; default 0.03): a frame taken later than this after the scan is left
+        // to the next one, and is not waited for: the wait stays short and the choice depends on the stamps, not on the arrivals.
+        fusion_camera_max_ahead_ = declare_parameter<double>("fusion_camera_max_ahead", 0.03);
         // true: a leaf whose detection touches the image border (field "edge") gives its class but never cuts: the
         // camera saw only part of the object, the LiDAR may see the rest outside the image
         fusion_edge_leaves_class_only_ = declare_parameter<bool>("fusion_edge_leaves_class_only", false);
@@ -805,7 +808,7 @@ private:
             cam.cloud_seen = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
             last_cam_[cam.name] = {stamp, res};
             noteArrival(cam.name, stamp);
-            if (pending_.active && std::abs(stamp - pending_.stamp) <= fusion_stamp_tolerance_) {
+            if (pending_.active && cameraUsable(stamp)) {
                 const auto it = pending_.cam_stamp.find(cam.name);
                 const bool nearer = fusion_camera_wait_ && it != pending_.cam_stamp.end() &&
                                     std::abs(stamp - pending_.stamp) < std::abs(it->second - pending_.stamp);
@@ -914,7 +917,7 @@ private:
             scan_arrivals_.emplace_back(pending_.stamp, pending_.arrived);
             while (scan_arrivals_.size() > 20) scan_arrivals_.pop_front();
             for (const auto& [name, sc] : last_cam_)
-                if (isLeafSource(name) ? leafUsable(name, sc.first) : std::abs(sc.first - pending_.stamp) <= fusion_stamp_tolerance_) {
+                if (isLeafSource(name) ? leafUsable(name, sc.first) : cameraUsable(sc.first)) {
                     pending_.cams[name] = sc.second;
                     pending_.cam_stamp[name] = sc.first;
                 }
@@ -933,6 +936,11 @@ private:
     bool fusion_retro_leaves_{false};
     double fusion_leaf_wait_sec_{0.0};
     bool fusion_camera_wait_{false};
+    double fusion_camera_max_ahead_{0.03};
+    bool cameraUsable(double stamp) const {
+        return std::abs(stamp - pending_.stamp) <= fusion_stamp_tolerance_ &&
+               (!fusion_camera_wait_ || stamp - pending_.stamp <= fusion_camera_max_ahead_);
+    }
     size_t camera_wait_ticks_ = 0;   // checks that found the leaves there and a camera cloud still missing (diagnostic)
     bool fusion_edge_leaves_class_only_{false};
     bool yolo_refine_footprint_cut_{false};
@@ -1049,7 +1057,8 @@ private:
                     // the nearest frame is here when the newest one is after the scan or less than half a period before it
                     const auto it = last_cam_.find(kv.first);
                     const double half = kv.second.periods.empty() ? 0.0 : 0.5 * *std::min_element(kv.second.periods.begin(), kv.second.periods.end());
-                    if (it == last_cam_.end() || it->second.first < pending_.stamp - half) { all = false; ++camera_wait_ticks_; break; }
+                    const bool nearer_coming = it != last_cam_.end() && it->second.first + 2.0 * half <= pending_.stamp + fusion_camera_max_ahead_;
+                    if (it == last_cam_.end() || (it->second.first < pending_.stamp - half && nearer_coming)) { all = false; ++camera_wait_ticks_; break; }
                 }
             if (all || waited > fusion_leaf_wait_sec_) {
                 ++leaf_wait_ticks_; leaf_wait_missed_ += all ? 0 : 1; leaf_wait_ms_.push_back(1000.0 * waited);

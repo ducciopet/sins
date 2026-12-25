@@ -496,6 +496,11 @@ public:
         // stopped arriving for seconds while the detections kept coming (the leaves of those frames are then lost).
         // Default false = paper-v2.
         yolo_mask_reliable_ = this->declare_parameter("yolo_mask_reliable", false);
+        // depth_pair_by_stamp (default false = off): the camera frame of a scan is chosen from the STAMPS alone. Off: from the
+        // frames that happen to have arrived; with depth_trigger_early the same scan took the frame before it, or the nearer
+        // one after it, depending on which message came first. On: the frames are looked at in stamp order and the first one
+        // that settles the choice (at or after the scan, or within half a period before it) closes it, later ones ignored.
+        depth_pair_by_stamp_ = this->declare_parameter("depth_pair_by_stamp", false);
         // depth_cloud_reliable: the cameras' native depth clouds are received with reliable QoS. A dense stereo cloud is about
         // 10 MB, i.e. many packets: best effort loses the whole cloud with one packet. A retransmitted cloud can arrive one
         // scan late. Not tried in complete runs. Needs a RELIABLE publisher: with a best
@@ -661,6 +666,7 @@ private:
         // messages + the LiDAR scan stamps still waiting for a camera frame at/after them.
         std::deque<sensor_msgs::msg::PointCloud2::ConstSharedPtr> native_ring;
         std::deque<double> native_targets;
+        size_t native_arrived{0};   // native clouds received so far (diagnostic)
         double last_processed_native_stamp{-1e9};
 
         // ---- Params ----
@@ -994,6 +1000,7 @@ private:
     // available (this was tried first and empirically was NOT).
     bool has_odom_{false};
     Eigen::Matrix4d T_global_base_latest_{Eigen::Matrix4d::Identity()};
+    bool depth_pair_by_stamp_{false};
     bool camera_pose_at_stamp_{false}, yolo_leaf_sync_{false}, yolo_leaf_aligned_path_{false}, depth_trigger_early_{false};
     double yolo_leaf_sync_tol_{0.07};
     bool yolo_leaf_sync_own_mask_{false};
@@ -1668,7 +1675,8 @@ private:
             cam.last_processed_native_stamp = -1e9;
         }
         cam.native_ring.push_back(msg);
-        while (cam.native_ring.size() > 6) cam.native_ring.pop_front();
+        ++cam.native_arrived;
+        while (cam.native_ring.size() > (depth_pair_by_stamp_ ? 12u : 6u)) cam.native_ring.pop_front();
         resolveNativeTargets(cam);
     }
 
@@ -1682,8 +1690,8 @@ private:
         if (v.size() < 50) return;
         auto med = [&v](int k) { std::vector<double> x; for (const auto& a : v) x.push_back(a[k]);
                                  std::nth_element(x.begin(), x.begin() + x.size() / 2, x.end()); return x[x.size() / 2]; };
-        RCLCPP_INFO(this->get_logger(), "[%s] camera timing (median of %zu frames): frame age at start %.1f ms, processing %.1f ms, %.0f input points",
-                    cam.name.c_str(), v.size(), med(0), med(1), med(2));
+        RCLCPP_INFO(this->get_logger(), "[%s] camera timing (median of %zu frames): frame age at start %.1f ms, processing %.1f ms, %.0f input points; clouds arrived so far %zu",
+                    cam.name.c_str(), v.size(), med(0), med(1), med(2), cam.native_arrived);
         v.clear();
     }
 
@@ -1702,6 +1710,33 @@ private:
     void resolveNativeTargets(CameraStream& cam) {
         while (!cam.native_targets.empty() && !cam.native_ring.empty()) {
             const double target = cam.native_targets.front();
+            if (depth_pair_by_stamp_) {
+                const auto& ring = cam.native_ring;
+                size_t j = 0;
+                for (; j < ring.size(); ++j) {
+                    const double s = stampSec(ring[j]->header.stamp);
+                    if (s >= target) break;
+                    double gap = 0.0;   // shortest of the last 4 gaps up to this frame (none known: no early choice)
+                    for (size_t i = j; i > 0 && j - i < 4; --i) {
+                        const double g = stampSec(ring[i]->header.stamp) - stampSec(ring[i - 1]->header.stamp);
+                        if (g > 0.0 && (gap == 0.0 || g < gap)) gap = g;
+                    }
+                    if (depth_trigger_early_ && j >= 2 && target - s <= 0.5 * gap) break;
+                }
+                if (j == ring.size()) {   // not settled yet
+                    if (stampSec(ring.back()->header.stamp) < target - depth_trigger_max_wait_sec_) { cam.native_targets.pop_front(); continue; }
+                    break;
+                }
+                auto best = ring[j];
+                if (j > 0 && std::abs(stampSec(ring[j - 1]->header.stamp) - target) < std::abs(stampSec(best->header.stamp) - target)) best = ring[j - 1];
+                cam.native_targets.pop_front();
+                const double bs = stampSec(best->header.stamp);
+                if (bs != cam.last_processed_native_stamp) {
+                    cam.last_processed_native_stamp = bs;
+                    onNativeDepthCloud(cam, best);
+                }
+                continue;
+            }
             const double newest = stampSec(cam.native_ring.back()->header.stamp);
             // depth_trigger_early: the newest frame is before the scan but within half a camera period of it, so the
             // next frame (one period later) cannot be nearer: process now instead of waiting a whole period for it
