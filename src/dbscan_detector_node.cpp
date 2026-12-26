@@ -37,6 +37,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <sensor_msgs/msg/time_reference.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <vision_msgs/msg/detection3_d_array.hpp>
@@ -296,6 +297,17 @@ public:
         // fusion_stamp_tolerance, keeps out the nearer frame that arrives later. On: the nearest frame wins, and the scan
         // waits for it, never beyond fusion_leaf_wait_sec. Works only with fusion_leaf_wait_sec > 0.
         fusion_camera_wait_ = declare_parameter<bool>("fusion_camera_wait", false);
+        // fusion_camera_announced (with fusion_camera_wait; default false = off): the camera cloud of a scan is the one preprocessing announces
+        // on /sins/<camera>/depth/scan_frame (depth_frame_before_scan). Off: guessed from the shortest gap between frames, and with an
+        // irregular camera the scan waited, up to fusion_leaf_wait_sec, for a frame that had never been taken.
+        fusion_camera_announced_ = declare_parameter<bool>("fusion_camera_announced", false);
+        // fusion_camera_motion_comp (default false = off): a camera cluster on a MOVING track is moved from the instant of its frame to the
+        // instant of the scan (track velocity x (scan - frame)) before it is merged with the scan's clusters. Without it one object seen at
+        // two instants is joined as if it were longer. A cluster is on a track when its centre lies in the track's box, predicted at the
+        // frame's instant and enlarged by fusion_camera_motion_margin [m]. The tracks are those of the scan before, chosen by stamp. Needs
+        // true frame times (<camera>.depth_time_offset): with wrong ones it moves the points the wrong way.
+        fusion_camera_motion_comp_ = declare_parameter<bool>("fusion_camera_motion_comp", false);
+        fusion_camera_motion_margin_ = declare_parameter<double>("fusion_camera_motion_margin", 0.3);
         // fusion_camera_max_ahead [s] (with fusion_camera_wait; default 0.03): a frame taken later than this after the scan is left
         // to the next one, and is not waited for: the wait stays short and the choice depends on the stamps, not on the arrivals.
         fusion_camera_max_ahead_ = declare_parameter<double>("fusion_camera_max_ahead", 0.03);
@@ -443,6 +455,17 @@ public:
             cam_ptr->sub = create_subscription<sensor_msgs::msg::PointCloud2>(
                 topic, rclcpp::SensorDataQoS(),
                 [this, cam_ptr, color_idx](const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) { onCameraCloud(*cam_ptr, color_idx, msg); });
+            if (fusion_camera_announced_)
+                cam_ptr->frame_sub = create_subscription<sensor_msgs::msg::TimeReference>(
+                    "/sins/" + cam_ptr->name + "/depth/scan_frame", rclcpp::QoS(10).reliable(),
+                    [this, cam_ptr](const sensor_msgs::msg::TimeReference::ConstSharedPtr m) {
+                        auto& sf = cam_ptr->scan_frame;
+                        const double t = stampSec(m->header.stamp);
+                        if (!sf.empty() && t < sf.rbegin()->first - 1.0) sf.clear();   // clock jumped back (bag loop)
+                        sf[t] = stampSec(m->time_ref);
+                        while (sf.size() > 12) sf.erase(sf.begin());
+                        tryFuse();
+                    });
             if (leaves_enabled_) {
                 std::string ltopic = leaves_topic_template_;
                 const auto lp = ltopic.find("{camera}");
@@ -461,7 +484,7 @@ public:
         wall_markers_sub_ = create_subscription<visualization_msgs::msg::MarkerArray>(
             "/sins/static_structures/wall_markers", rclcpp::QoS(10),
             [this](const visualization_msgs::msg::MarkerArray::ConstSharedPtr msg) { onWallMarkers(msg); });
-        if (fusion_late_leaves_motion_comp_ || pair_split_moving_radius_ > 0.0)
+        if (fusion_late_leaves_motion_comp_ || pair_split_moving_radius_ > 0.0 || fusion_camera_motion_comp_)
             tracks_sub_ = create_subscription<vision_msgs::msg::Detection3DArray>(
                 tracks_topic_, rclcpp::QoS(10), [this](const vision_msgs::msg::Detection3DArray::ConstSharedPtr msg) {
                     tracks_.clear();
@@ -470,8 +493,11 @@ public:
                         if (d.results.empty()) continue;
                         const auto& v = d.results[0].pose.pose.position;   // tracker_node: results[0] = status, pose = velocity
                         tracks_.push_back({Eigen::Vector3d(d.bbox.center.position.x, d.bbox.center.position.y, d.bbox.center.position.z),
-                                           Eigen::Vector3d(v.x, v.y, v.z), d.results[0].hypothesis.class_id == "dynamic"});
+                                           Eigen::Vector3d(v.x, v.y, v.z), d.results[0].hypothesis.class_id == "dynamic",
+                                           Eigen::Vector3d(d.bbox.size.x, d.bbox.size.y, d.bbox.size.z),
+                                           Eigen::Quaterniond(d.bbox.center.orientation.w, d.bbox.center.orientation.x, d.bbox.center.orientation.y, d.bbox.center.orientation.z)});
                     }
+                    if (fusion_camera_motion_comp_) tracks_hist_.push(tracks_stamp_, tracks_);
                 });
         lidar_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
             lidar_topic_, rclcpp::SensorDataQoS(),
@@ -491,6 +517,8 @@ private:
         rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_pub;
         rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub;
         rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr leaves_sub;
+        rclcpp::Subscription<sensor_msgs::msg::TimeReference>::SharedPtr frame_sub;
+        std::map<double, double> scan_frame;   // fusion_camera_announced: scan stamp -> stamp of its frame (0 = none)
         double cloud_seen = -1e9;   // wall-clock time of the last camera cloud
         std::deque<double> periods;  // stamp differences of the last clouds [s]
         double leaves_seen = -1e9;  // wall-clock time of the last leaves message (a source only counts while it is alive)
@@ -1008,8 +1036,16 @@ private:
     double occ_ms_ = 0.0;
     double scale_merge_ms_ = 0.0;
     size_t late_compensated_ = 0, fragments_merged_ = 0;   // diagnostics
-    struct TrackState { Eigen::Vector3d pos, vel; bool dynamic = false; };
+    struct TrackState {
+        Eigen::Vector3d pos, vel; bool dynamic = false;
+        Eigen::Vector3d size = Eigen::Vector3d::Zero(); Eigen::Quaterniond rot = Eigen::Quaterniond::Identity();
+    };
     std::vector<TrackState> tracks_;
+    sins::StampHistory<std::vector<TrackState>> tracks_hist_;      // fusion_camera_motion_comp: tracks by scan stamp
+    bool fusion_camera_announced_{false}, fusion_camera_motion_comp_{false};
+    double fusion_camera_motion_margin_{0.3};
+    size_t cam_comp_moved_ = 0, cam_comp_seen_ = 0, cam_comp_scans_ = 0;       // diagnostics
+    double cam_comp_shift_ = 0.0;
     double tracks_stamp_ = 0.0;
     rclcpp::Subscription<vision_msgs::msg::Detection3DArray>::SharedPtr tracks_sub_;
     std::map<std::string, double> leaf_used_stamp_;   // newest leaf stamp already fused, per "<camera>_yolo" source
@@ -1081,6 +1117,16 @@ private:
             }
             if (fusion_camera_wait_ && all)
                 for (const auto& kv : cameras_) {
+                    if (fusion_camera_announced_) {
+                        const auto a = kv.second.scan_frame.lower_bound(pending_.stamp - 1e-3);
+                        if (a == kv.second.scan_frame.end() || a->first > pending_.stamp + 1e-3) {   // not announced yet
+                            if (!kv.second.scan_frame.empty() && pending_.stamp - kv.second.scan_frame.rbegin()->first < 1.0) { all = false; ++camera_wait_ticks_; break; }
+                            continue;                                                                 // no such camera
+                        }
+                        const auto it = last_cam_.find(kv.first);
+                        if (a->second > 0.0 && (it == last_cam_.end() || it->second.first < a->second - 1e-4)) { all = false; ++camera_wait_ticks_; break; }
+                        continue;
+                    }
                     if (!(wall - kv.second.cloud_seen < 1.0)) continue;   // no camera, or a dead one: not waited for
                     // the nearest frame is here when the newest one is after the scan or less than half a period before it
                     const auto it = last_cam_.find(kv.first);
@@ -1172,13 +1218,55 @@ private:
         return s;
     }
 
+    // fusion_camera_motion_comp (see the parameter's comment)
+    void moveCameraClusters() {
+        const auto* tr = tracks_hist_.at(pending_.stamp, 0.08);
+        const double t_tr = tracks_hist_.stampAt(pending_.stamp, 0.08);
+        if (!tr || pending_.stamp - t_tr > 0.35) return;
+        for (const auto& name : camera_names_) {
+            const auto src = pending_.cams.find(name);
+            const auto st = pending_.cam_stamp.find(name);
+            if (src == pending_.cams.end() || !src->second || st == pending_.cam_stamp.end()) continue;
+            const double dt = pending_.stamp - st->second;
+            if (std::abs(dt) < 1e-3) continue;
+            std::shared_ptr<SourceResult> moved;      // the original is shared with last_cam_: never changed
+            for (size_t b = 0; b < src->second->boxes.size(); ++b) {
+                ++cam_comp_seen_;
+                const Eigen::Vector3d c = src->second->boxes[b].center;
+                const TrackState* on = nullptr;
+                double best = std::numeric_limits<double>::max();
+                for (const auto& t : *tr) {
+                    if (!t.dynamic) continue;
+                    const Eigen::Vector3d d = c - (t.pos + t.vel * (st->second - t_tr));
+                    const Eigen::Vector3d q = t.rot.conjugate() * Eigen::Vector3d(d.x(), d.y(), 0.0);
+                    if (std::abs(q.x()) > 0.5 * t.size.x() + fusion_camera_motion_margin_ || std::abs(q.y()) > 0.5 * t.size.y() + fusion_camera_motion_margin_ ||
+                        std::abs(d.z()) > 0.5 * t.size.z() + fusion_camera_motion_margin_) continue;
+                    if (d.head<2>().norm() < best) { best = d.head<2>().norm(); on = &t; }
+                }
+                if (!on) continue;
+                const Eigen::Vector3d sh(on->vel.x() * dt, on->vel.y() * dt, 0.0);
+                if (!moved) moved = std::make_shared<SourceResult>(*src->second);
+                moved->boxes[b].center += sh;
+                for (int p : moved->box_points[b]) moved->pts[static_cast<size_t>(p)] += sh.cast<float>();
+                ++cam_comp_moved_;
+                cam_comp_shift_ += sh.norm();
+            }
+            if (moved) src->second = moved;
+        }
+        if (++cam_comp_scans_ % 100 == 0)
+            RCLCPP_INFO(get_logger(), "camera clusters moved to the scan: %zu of %zu, %.1f cm on average (total)", cam_comp_moved_, cam_comp_seen_,
+                        cam_comp_moved_ ? 100.0 * cam_comp_shift_ / static_cast<double>(cam_comp_moved_) : 0.0);
+    }
+
     // pair_split (see the parameter's comment)
     void splitPairs(std::vector<Fused>& fused, double stamp) {
         std::vector<Fused> extra;
         std::vector<Eigen::Vector2d> moving;   // predicted positions of the DYNAMIC tracks (pair_split_moving_radius)
-        if (pair_split_moving_radius_ > 0.0 && std::abs(stamp - tracks_stamp_) <= 0.5)
-            for (const auto& t : tracks_)
-                if (t.dynamic) { const Eigen::Vector3d q = t.pos + t.vel * (stamp - tracks_stamp_); moving.emplace_back(q.x(), q.y()); }
+        const auto* by_stamp = tracks_hist_.at(stamp, 0.08);         // filled only with fusion_camera_motion_comp
+        const double t_tr = by_stamp ? tracks_hist_.stampAt(stamp, 0.08) : tracks_stamp_;
+        if (pair_split_moving_radius_ > 0.0 && std::abs(stamp - t_tr) <= 0.5)
+            for (const auto& t : by_stamp ? *by_stamp : tracks_)
+                if (t.dynamic) { const Eigen::Vector3d q = t.pos + t.vel * (stamp - t_tr); moving.emplace_back(q.x(), q.y()); }
         for (auto& f : fused) {
             ++pair_split_seen_;
             if (!f.yolo_class.empty() && !pair_split_classes_.count(f.yolo_class)) continue;
@@ -1485,6 +1573,7 @@ private:
             late_leaf_age_ms_.clear();
         }
         if (split_masked_ && pending_.lidar) undoMaskedSplits();
+        if (fusion_camera_motion_comp_) moveCameraClusters();
         struct Item { unsigned src; const SourceResult* res; size_t idx; };
         std::vector<Item> items;
         if (pending_.lidar) for (size_t i = 0; i < pending_.lidar->boxes.size(); ++i) items.push_back({0, pending_.lidar.get(), i});

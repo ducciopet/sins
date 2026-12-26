@@ -171,6 +171,7 @@
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
+#include <sensor_msgs/msg/time_reference.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <std_msgs/msg/header.hpp>
 #include <vision_msgs/msg/detection2_d_array.hpp>
@@ -507,6 +508,15 @@ public:
         // one after it, depending on which message came first. On: the frames are looked at in stamp order and the first one
         // that settles the choice (at or after the scan, or within half a period before it) closes it, later ones ignored.
         depth_pair_by_stamp_ = this->declare_parameter("depth_pair_by_stamp", false);
+        // depth_frame_before_scan [s] (default 0 = off; wins over depth_pair_by_stamp): a scan takes the NEWEST camera frame taken before it, at
+        // most this old. A frame thus goes to the first scan after it, so with 0.1 at 10 Hz (almost) none is left out, and nothing is
+        // waited for: the nearest-frame rule had to see the next frame, which an irregular camera (CODa's ZED: gaps of 100-180 ms)
+        // delivers after the scan is over. The choice is announced on /sins/<camera>/depth/scan_frame (header.stamp = scan, time_ref
+        // = frame, 0 = none), so the fusion knows what to expect. depth_frame_grace_sec: a frame taken just before the scan may still be
+        // on its way; only when one can be (last frame older than the shortest recent gap), the choice is held this long.
+        // The time of a frame = its stamp + <camera>.depth_time_offset.
+        depth_frame_before_scan_ = this->declare_parameter("depth_frame_before_scan", 0.0);
+        depth_frame_grace_sec_ = this->declare_parameter("depth_frame_grace_sec", 0.015);
         // depth_from_image (default false = off): cameras with a native cloud (aligned_depth_cloud_topic) are read from the sensor's own
         // depth IMAGE (depth_topic, 16UC1) and deprojected here, the same points in the same order. The image is 1-2.5 MB where the
         // cloud is 4-11 MB: it fits the receive buffer, none is lost, and one more hop in another process goes away.
@@ -631,6 +641,11 @@ public:
         for (const auto& name : camera_names_) {
             setupCamera(name);
         }
+        if (depth_frame_before_scan_ > 0.0)
+            depth_grace_timer_ = this->create_wall_timer(std::chrono::milliseconds(5), [this]() {
+                for (auto& c : cameras_)
+                    if (!c->native_targets.empty()) resolveNativeTargets(*c);
+            });
 
         RCLCPP_INFO(this->get_logger(), "preprocessing_node ready");
         RCLCPP_INFO(this->get_logger(), "  lidar topic: %s", lidar_topic_.c_str());
@@ -678,6 +693,9 @@ private:
         // messages + the LiDAR scan stamps still waiting for a camera frame at/after them.
         std::deque<sensor_msgs::msg::PointCloud2::ConstSharedPtr> native_ring;
         std::deque<double> native_targets;
+        std::deque<std::chrono::steady_clock::time_point> native_target_since;   // depth_frame_before_scan: when each target was queued
+        double depth_time_offset{0.0};
+        rclcpp::Publisher<sensor_msgs::msg::TimeReference>::SharedPtr pub_scan_frame;
         rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr sub_depth_image;   // depth_from_image
         int depth_image_stride{1};
         std::deque<sensor_msgs::msg::Image::ConstSharedPtr> held_depth;   // images that came before the camera_info
@@ -1024,6 +1042,8 @@ private:
     bool yolo_leaf_sync_own_mask_{false};
     bool yolo_mask_reliable_{false};
     bool depth_cloud_reliable_{false};
+    double depth_frame_before_scan_{0.0}, depth_frame_grace_sec_{0.015};
+    rclcpp::TimerBase::SharedPtr depth_grace_timer_;
     std::deque<std::pair<double, Eigen::Matrix4d>> pose_hist_;   // (stamp, T_global_base) of the last LiDAR-synced poses
 
     // T_global_base at time t (camera_pose_at_stamp): interpolation between the two bracketing LiDAR-synced poses
@@ -1084,6 +1104,12 @@ private:
         // dataset timing constant, measured by projecting the LiDAR onto the images (CODa stereo bags: +0.1, the
         // conversion stamps frame i with scan i but frame i shows the scene of scan i+1). 0 = stamps are right.
         cam->image_time_offset = p("image_time_offset", 0.0);
+        // [s] the same for its depth image (depth_from_image): added to the stamp on arrival, so the pose, the pairing with the scan and the
+        // motion compensation of the fusion all use the true instant. Measured on the still scene and on the images' rotation
+        // (jo_sim eval/scripts/analysis/depth_lag_yaw.py, image_lag_yaw.py); CODa stereo +0.08: frame i belongs to scan i + 1.
+        cam->depth_time_offset = p("depth_time_offset", 0.0);
+        if (depth_frame_before_scan_ > 0.0)
+            cam->pub_scan_frame = this->create_publisher<sensor_msgs::msg::TimeReference>("/sins/" + name + "/depth/scan_frame", rclcpp::QoS(10).reliable());
         cam->depth_image_stride = std::max(1, static_cast<int>(p("depth_image_stride", 1)));
         cam->ground_mask_topic = p("ground_mask_topic", std::string(""));
         cam->yolo_detections_topic = p("yolo_detections_topic", std::string(""));
@@ -1727,6 +1753,8 @@ private:
         const uint32_t st = static_cast<uint32_t>(cam.depth_image_stride);
         auto out = std::make_shared<sensor_msgs::msg::PointCloud2>();
         out->header = img->header;
+        if (cam.depth_time_offset != 0.0)
+            out->header.stamp = rclcpp::Time(img->header.stamp) + rclcpp::Duration::from_nanoseconds(static_cast<int64_t>(std::llround(cam.depth_time_offset * 1e9)));
         out->fields.resize(3);
         for (size_t i = 0; i < 3; ++i) {
             out->fields[i].name = std::string(1, static_cast<char>('x' + i));
@@ -1765,11 +1793,12 @@ private:
         if (!cam.native_ring.empty() && stampSec(msg->header.stamp) < stampSec(cam.native_ring.back()->header.stamp) - 1.0) {
             cam.native_ring.clear();  // clock jumped back (bag loop)
             cam.native_targets.clear();
+            cam.native_target_since.clear();
             cam.last_processed_native_stamp = -1e9;
         }
         cam.native_ring.push_back(msg);
         ++cam.native_arrived;
-        while (cam.native_ring.size() > (depth_pair_by_stamp_ ? 12u : 6u)) cam.native_ring.pop_front();
+        while (cam.native_ring.size() > (depth_pair_by_stamp_ || depth_frame_before_scan_ > 0.0 ? 12u : 6u)) cam.native_ring.pop_front();
         resolveNativeTargets(cam);
     }
 
@@ -1793,14 +1822,49 @@ private:
         const double t = stampSec(scan_stamp);
         for (auto& cam : cameras_) {
             if (cam->aligned_depth_cloud_topic.empty()) continue;
-            if (!cam->native_targets.empty() && t < cam->native_targets.back() - 1.0) cam->native_targets.clear();
+            if (!cam->native_targets.empty() && t < cam->native_targets.back() - 1.0) { cam->native_targets.clear(); cam->native_target_since.clear(); }
             cam->native_targets.push_back(t);
             while (cam->native_targets.size() > 4) cam->native_targets.pop_front();
+            cam->native_target_since.push_back(std::chrono::steady_clock::now());
+            while (cam->native_target_since.size() > cam->native_targets.size()) cam->native_target_since.pop_front();
             resolveNativeTargets(*cam);
         }
     }
 
+    // depth_frame_before_scan (see the parameter's own comment)
+    void resolveBeforeScan(CameraStream& cam) {
+        while (!cam.native_targets.empty()) {
+            const double target = cam.native_targets.front();
+            sensor_msgs::msg::PointCloud2::ConstSharedPtr best;
+            bool newer = false;
+            double prev = 0.0, gap = 0.0;      // shortest of the last gaps between frames, up to the scan
+            for (const auto& m : cam.native_ring) {
+                const double s = stampSec(m->header.stamp);
+                if (s > target + 1e-4) { newer = true; break; }
+                if (prev > 0.0 && s > prev && (gap == 0.0 || s - prev < gap)) gap = s - prev;
+                prev = s;
+                best = m;
+            }
+            const bool settled = newer || (best && gap > 0.0 && prev + 0.8 * gap > target);   // no other frame can lie between it and the scan
+            const double held = std::chrono::duration<double>(std::chrono::steady_clock::now() - cam.native_target_since.front()).count();
+            if (!settled && held < depth_frame_grace_sec_) return;      // looked at again by depth_grace_timer_ or by the next frame
+            cam.native_targets.pop_front();
+            cam.native_target_since.pop_front();
+            const bool use = best && target - prev <= depth_frame_before_scan_ + 1e-4;
+            sensor_msgs::msg::TimeReference ref;
+            ref.header.stamp = rclcpp::Time(static_cast<int64_t>(std::llround(target * 1e9)));
+            ref.source = cam.name;
+            if (use) ref.time_ref = best->header.stamp;
+            cam.pub_scan_frame->publish(ref);
+            if (use && prev != cam.last_processed_native_stamp) {
+                cam.last_processed_native_stamp = prev;
+                onNativeDepthCloud(cam, best);
+            }
+        }
+    }
+
     void resolveNativeTargets(CameraStream& cam) {
+        if (depth_frame_before_scan_ > 0.0) { resolveBeforeScan(cam); return; }
         while (!cam.native_targets.empty() && !cam.native_ring.empty()) {
             const double target = cam.native_targets.front();
             if (depth_pair_by_stamp_) {

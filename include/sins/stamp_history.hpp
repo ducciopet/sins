@@ -26,6 +26,13 @@ public:
         return nullptr;
     }
 
+    // stamp of the value at() returns; a large negative number = none
+    double stampAt(double t, double min_age) const {
+        for (auto it = h_.rbegin(); it != h_.rend(); ++it)
+            if (t - it->first >= min_age - 1e-6) return it->first;
+        return -1e18;
+    }
+
 private:
     size_t keep_;
     std::deque<std::pair<double, T>> h_;
