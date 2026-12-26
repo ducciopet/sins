@@ -308,6 +308,10 @@ public:
         // true frame times (<camera>.depth_time_offset): with wrong ones it moves the points the wrong way.
         fusion_camera_motion_comp_ = declare_parameter<bool>("fusion_camera_motion_comp", false);
         fusion_camera_motion_margin_ = declare_parameter<double>("fusion_camera_motion_margin", 0.3);
+        // fusion_camera_motion_cameras: only these cameras (default empty = all). List the ones whose capture time has been measured: with an
+        // uncertainty as large as the frame's age the correction is as likely to worsen as to help.
+        for (const auto& c : declare_parameter<std::vector<std::string>>("fusion_camera_motion_cameras", std::vector<std::string>{}))
+            if (!c.empty()) fusion_camera_motion_cameras_.insert(c);
         // fusion_camera_max_ahead [s] (with fusion_camera_wait; default 0.03): a frame taken later than this after the scan is left
         // to the next one, and is not waited for: the wait stays short and the choice depends on the stamps, not on the arrivals.
         fusion_camera_max_ahead_ = declare_parameter<double>("fusion_camera_max_ahead", 0.03);
@@ -1044,6 +1048,7 @@ private:
     sins::StampHistory<std::vector<TrackState>> tracks_hist_;      // fusion_camera_motion_comp: tracks by scan stamp
     bool fusion_camera_announced_{false}, fusion_camera_motion_comp_{false};
     double fusion_camera_motion_margin_{0.3};
+    std::set<std::string> fusion_camera_motion_cameras_;
     size_t cam_comp_moved_ = 0, cam_comp_seen_ = 0, cam_comp_scans_ = 0;       // diagnostics
     double cam_comp_shift_ = 0.0;
     double tracks_stamp_ = 0.0;
@@ -1224,6 +1229,7 @@ private:
         const double t_tr = tracks_hist_.stampAt(pending_.stamp, 0.08);
         if (!tr || pending_.stamp - t_tr > 0.35) return;
         for (const auto& name : camera_names_) {
+            if (!fusion_camera_motion_cameras_.empty() && !fusion_camera_motion_cameras_.count(name)) continue;
             const auto src = pending_.cams.find(name);
             const auto st = pending_.cam_stamp.find(name);
             if (src == pending_.cams.end() || !src->second || st == pending_.cam_stamp.end()) continue;
