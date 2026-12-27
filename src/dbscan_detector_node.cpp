@@ -441,6 +441,9 @@ public:
         // the same points, one per 10 cm cell and x/y/z only, for tracker_node's track_vehicle_box_fit (published only when subscribed):
         // fused/clusters grows past 1 MB near vehicles and then mostly gets lost (best effort, 23/12: 100% received below 400 KB, ~10% above 800 KB)
         fused_thin_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("/sins/dbscan_detector/fused/points_thin", rclcpp::SensorDataQoS());
+        // the points of each box for the tracker's motion vote, small enough to arrive and delivered reliably (tracker_node, track_points_by_box);
+        // published only if somebody listens, see publishByBox()
+        fused_by_box_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("/sins/dbscan_detector/fused/points_by_box", rclcpp::QoS(10).reliable());
         fusion_timer_ = create_wall_timer(std::chrono::milliseconds(fusion_leaf_wait_sec_ > 0.0 ? 5 : 20), [this] { tryFuse(); });
 
         int color_idx = 0;
@@ -1190,6 +1193,33 @@ private:
                                     // see onLeaves()'s own comment on why this now survives past this file
         bool absorbed = false;     // merged into another object by yolo_refine_merge_fragments: dropped before publishing
     };
+
+    // fused/clusters without what the tracker does not use. A box of more than 500 points abstains from the point motion vote
+    // (track_point_vote_max_points), and the surface shift reads every (n / 150)-th point: such a box sends those points only, 150 to 200, and
+    // its real number of points n in every point. Same vote and same shift as from the full cloud, in a fraction of the bytes.
+    void publishByBox(const std_msgs::msg::Header& header, const std::vector<Fused>& fused) const {
+        constexpr size_t kFull = 500, kSub = 150;
+        const auto step = [](size_t n) { return n > kFull ? n / kSub : size_t{1}; };
+        size_t total = 0;
+        for (const auto& f : fused) total += (f.pts.size() + step(f.pts.size()) - 1) / step(f.pts.size());
+        sensor_msgs::msg::PointCloud2 cloud;
+        cloud.header = header;
+        sensor_msgs::PointCloud2Modifier mod(cloud);
+        mod.setPointCloud2Fields(5, "x", 1, sensor_msgs::msg::PointField::FLOAT32, "y", 1, sensor_msgs::msg::PointField::FLOAT32,
+                                 "z", 1, sensor_msgs::msg::PointField::FLOAT32, "det_idx", 1, sensor_msgs::msg::PointField::UINT32,
+                                 "n", 1, sensor_msgs::msg::PointField::UINT32);
+        mod.resize(total);
+        sensor_msgs::PointCloud2Iterator<float> x(cloud, "x"), y(cloud, "y"), z(cloud, "z");
+        sensor_msgs::PointCloud2Iterator<uint32_t> i(cloud, "det_idx"), n(cloud, "n");
+        for (size_t k = 0; k < fused.size(); ++k) {
+            const auto& pts = fused[k].pts;
+            for (size_t j = 0; j < pts.size(); j += step(pts.size())) {
+                *x = pts[j].x(); *y = pts[j].y(); *z = pts[j].z(); *i = static_cast<uint32_t>(k); *n = static_cast<uint32_t>(pts.size());
+                ++x; ++y; ++z; ++i; ++n;
+            }
+        }
+        fused_by_box_pub_->publish(cloud);
+    }
 
     void publishThin(const std_msgs::msg::Header& header, const std::vector<Fused>& fused) const {
         constexpr double kCell = 0.1;   // [m]
@@ -2367,6 +2397,7 @@ private:
             fused_cloud_pub_->publish(cloud);
         }
         if (fused_thin_pub_->get_subscription_count() > 0) publishThin(arr.header, fused);   // before the boxes, as above
+        if (fused_by_box_pub_->get_subscription_count() > 0) publishByBox(arr.header, fused);
         fused_pub_->publish(arr);
 
         // All fused boxes share ONE colour (fused_color); which sources built each is in the detection's class_id.
@@ -2512,7 +2543,7 @@ private:
     rclcpp::TimerBase::SharedPtr fusion_timer_;
     rclcpp::Publisher<vision_msgs::msg::Detection3DArray>::SharedPtr fused_pub_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr fused_markers_pub_;
-    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr fused_cloud_pub_, fused_thin_pub_;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr fused_cloud_pub_, fused_thin_pub_, fused_by_box_pub_;
     std::set<std::string> fused_last_names_;
     struct FusionStats {
         size_t ticks = 0, sources = 0, fused = 0, merged = 0, pts_before = 0, pts_after = 0, cams = 0, nested = 0, nested_split = 0, nested_left = 0, merges = 0, refined = 0, residuals = 0, no_evidence = 0, merge_failed = 0, lidar_in = 0, lidar_out = 0;

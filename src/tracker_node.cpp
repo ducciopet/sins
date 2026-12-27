@@ -287,6 +287,7 @@
 #include <numeric>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #include "sins/range_image.hpp"
@@ -492,6 +493,7 @@ struct Track {
     // isDisocclusionArtifact()'s own comment) — see pointCloudVoteRatio()'s own comment for prev_points, and
     // the constructor's own comment for pos_hist (a short window of this track's own recent raw observations).
     std::vector<Eigen::Vector3f> prev_points;
+    bool prev_points_reduced = false;   // track_points_by_box: prev_points is a part of a box too large for the vote
     std::deque<Eigen::Vector3d> pos_hist;
     // (stamp, raw xy) of this track's matched observations over the last track_disocclusion_travel_window s
     std::deque<std::pair<double, Eigen::Vector2d>> travel_hist;
@@ -1450,9 +1452,24 @@ public:
         // message cached, matched against each tick's own detections by stamp (see parsePointsByDetection()).
         // dbscan_detector_node only actually publishes this cloud when it has a subscriber, so subscribing here
         // is what turns that publishing on.
-        sub_clusters_ = create_subscription<sensor_msgs::msg::PointCloud2>(
-            fused_clusters_topic_, rclcpp::SensorDataQoS(),
-            [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg) { latest_clusters_ = msg; });
+        // track_points_by_box (default false = off, the full cloud fused/clusters): the vote and the surface shift read fused/points_by_box, the
+        // same points without those they do not use (dbscan_detector_node::publishByBox), delivered reliably and looked up by the stamp of the
+        // boxes. fused/clusters is best effort and up to 1 MB and more: a receive buffer that is too small loses it, and the vote then
+        // abstains in silence. track_points_wait_sec: the cloud leaves before the boxes, but over another reader; wait for it at most this long.
+        points_by_box_ = declare_parameter<bool>("track_points_by_box", false);
+        points_wait_sec_ = declare_parameter<double>("track_points_wait_sec", 0.005);
+        if (points_by_box_ && (fragment_merge_margin_ >= 0.0 || absorb_pieces_ || veh_mem_)) {
+            RCLCPP_WARN(get_logger(), "track_points_by_box ignored: merging pieces pools their points and needs all of them");
+            points_by_box_ = false;
+        }
+        if (points_by_box_)
+            sub_by_box_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+                "/sins/dbscan_detector/fused/points_by_box", rclcpp::QoS(10).reliable(),
+                [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg) { by_box_[rclcpp::Time(msg->header.stamp).nanoseconds()] = msg; });
+        else
+            sub_clusters_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+                fused_clusters_topic_, rclcpp::SensorDataQoS(),
+                [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg) { latest_clusters_ = msg; });
         if (vehicle_box_ && vehicle_box_fit_)
             sub_thin_ = create_subscription<sensor_msgs::msg::PointCloud2>(
                 "/sins/dbscan_detector/fused/points_thin", rclcpp::SensorDataQoS(),
@@ -1697,6 +1714,45 @@ private:
             if (iou > duplicate_track_iou_thresh_ && sizeDiff < duplicate_track_size_thresh_) return true;
         }
         return false;
+    }
+
+    // track_points_by_box: the cloud of these very boxes, by stamp. reduced = boxes of which only a part of the points was sent.
+    std::map<size_t, std::vector<Eigen::Vector3f>> pointsByBox(const builtin_interfaces::msg::Time& stamp, std::set<size_t>& reduced) {
+        std::map<size_t, std::vector<Eigen::Vector3f>> out;
+        const int64_t key = rclcpp::Time(stamp).nanoseconds();
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto waited = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+        auto it = by_box_.find(key);
+        while (it == by_box_.end()) {
+            sensor_msgs::msg::PointCloud2 m;
+            rclcpp::MessageInfo info;
+            if (sub_by_box_->take(m, info)) {
+                const int64_t k = rclcpp::Time(m.header.stamp).nanoseconds();
+                by_box_[k] = std::make_shared<sensor_msgs::msg::PointCloud2>(std::move(m));
+                it = by_box_.find(key);
+                continue;
+            }
+            if (waited() > points_wait_sec_) break;
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        by_box_wait_max_ms_ = std::max(by_box_wait_max_ms_, waited() * 1000.0);
+        const bool found = it != by_box_.end();
+        ++(found ? by_box_found_ : by_box_missing_);
+        if (found) {
+            by_box_max_bytes_ = std::max(by_box_max_bytes_, it->second->data.size());
+            sensor_msgs::PointCloud2ConstIterator<float> x(*it->second, "x"), y(*it->second, "y"), z(*it->second, "z");
+            sensor_msgs::PointCloud2ConstIterator<uint32_t> i(*it->second, "det_idx"), n(*it->second, "n");
+            std::map<size_t, uint32_t> total;
+            for (; x != x.end(); ++x, ++y, ++z, ++i, ++n) { out[*i].emplace_back(*x, *y, *z); total[*i] = *n; }
+            for (const auto& [k, v] : total) if (out[k].size() < v) reduced.insert(k);
+        }
+        // drop what can no longer be asked for; a clock that jumps back (bag loop) starts afresh
+        by_box_.erase(by_box_.begin(), by_box_.upper_bound(key));
+        while (by_box_.size() > 20) by_box_.erase(by_box_.begin());
+        if ((by_box_found_ + by_box_missing_) % 50 == 0)
+            RCLCPP_INFO(get_logger(), "points by box: found %ld, missing %ld, wait max %.2f ms, largest %.0f kB (total)", by_box_found_, by_box_missing_,
+                        by_box_wait_max_ms_, by_box_max_bytes_ / 1e3);
+        return out;
     }
 
     // Parses the cached fused/clusters cloud's det_idx field (dbscan_detector_node's own addition, see that
@@ -2601,7 +2657,8 @@ private:
             }), class_anchors_.end());
         refreshCameraTf(msg->header.stamp);  // once per tick, not per track — see its own comment
         refreshLidarTf(msg->header.stamp);
-        std::map<size_t, std::vector<Eigen::Vector3f>> points_by_det = parsePointsByDetection(stamp);
+        std::set<size_t> reduced;   // track_points_by_box
+        std::map<size_t, std::vector<Eigen::Vector3f>> points_by_det = points_by_box_ ? pointsByBox(msg->header.stamp, reduced) : parsePointsByDetection(stamp);
 
         // Predicted position per track (this tick's Kalman prediction) + each track's own previous raw
         // observation — the same two reference points v1's computeAssociationScore compares a detection against.
@@ -3303,10 +3360,12 @@ private:
             // tick's use regardless of whether voting happened this tick (empty if the clusters cloud was
             // unavailable/stale, which simply makes next tick's vote abstain too).
             const auto pit = points_by_det.find(static_cast<size_t>(di));
-            const double voteRatio = pit != points_by_det.end()
+            const bool pts_reduced = reduced.count(static_cast<size_t>(di)) > 0;   // more points than the vote accepts: abstain, as with all of them
+            const double voteRatio = pit != points_by_det.end() && !pts_reduced && !tr.prev_points_reduced
                 ? pointCloudVoteRatio(pit->second, tr.prev_points, tr.kf.vel(), dt) : -1.0;
             const bool point_vote_evidence = voteRatio >= point_vote_thresh_;  // a negative (abstain) ratio never clears this
             tr.prev_points = pit != points_by_det.end() ? pit->second : std::vector<Eigen::Vector3f>{};
+            tr.prev_points_reduced = pts_reduced;
             if (dbg_csv_ || point_shift_min_frac_ > 0.0) pointSurfaceShift(tr, pit != points_by_det.end() ? &pit->second : nullptr, stamp);
             const bool point_shift_evidence = point_shift_min_frac_ > 0.0 && tr.dbg_pm_frac >= point_shift_min_frac_;
             const bool point_shift_vetoed = point_shift_veto_ && point_shift_min_frac_ > 0.0 && tr.dbg_pm_frac >= 0.0 &&
@@ -4497,6 +4556,12 @@ private:
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_clusters_, sub_thin_;
     sensor_msgs::msg::PointCloud2::ConstSharedPtr latest_thin_;
     sensor_msgs::msg::PointCloud2::ConstSharedPtr latest_clusters_;
+    bool points_by_box_{false};                                                        // track_points_by_box
+    double points_wait_sec_{0.005}, by_box_wait_max_ms_{0.0};
+    long by_box_found_{0}, by_box_missing_{0};
+    size_t by_box_max_bytes_{0};
+    std::map<int64_t, sensor_msgs::msg::PointCloud2::ConstSharedPtr> by_box_;           // stamp -> cloud, not yet used
+    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_by_box_;
     std::string lidar_frame_;
     int disocclusion_pos_hist_window_{10};
     double disocclusion_min_cos_angle_{0.97}, disocclusion_min_range_margin_{0.3};
