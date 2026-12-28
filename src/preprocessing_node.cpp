@@ -743,6 +743,7 @@ private:
         double skew_aligned{0.0};
         std::array<double, 5> dist_aligned{0.0, 0.0, 0.0, 0.0, 0.0};
         bool dist_nonzero{false};
+        double dist_r2_max{std::numeric_limits<double>::infinity()};   // the distortion polynomial grows only up to this radius (squared, normalized plane)
         int aligned_width{0}, aligned_height{0};   // color camera_info resolution K refers to
         bool has_depth_camera_info{false};
         bool has_aligned_depth_camera_info{false};
@@ -1038,6 +1039,15 @@ private:
     // occupied cells touching (26-neighbourhood) are linked, so two points link when 0 < gap <= ~r (at most r/2*2*sqrt(3)
     // in the worst corner case). Cost grows with the occupied cells, not with the points (dense depth leaves).
     // group id (any int) of every point
+    // plumb_bob: r (1 + k1 r^2 + k2 r^4 + k3 r^6) stops growing at some radius when the coefficients say so; beyond it the
+    // formula brings points the camera cannot see back INSIDE the image. Smallest such radius squared, infinity if none.
+    static double distortionR2Max(const std::array<double, 5>& k) {
+        for (double r = 0.0; r < 60.0; r += 1e-3) {   // 60 = 89 deg off the axis
+            const double r2 = r * r;
+            if (1.0 + r2 * (3.0 * k[0] + r2 * (5.0 * k[1] + r2 * 7.0 * k[4])) <= 0.0) return r2;
+        }
+        return std::numeric_limits<double>::infinity();
+    }
     static std::vector<int> connectedGroups(const std::vector<Eigen::Vector3f>& p, double r) {
         const double c = 0.5 * r;
         auto cellOf = [c](const Eigen::Vector3f& q) {
@@ -1574,6 +1584,7 @@ private:
         cam.dist_nonzero = false;
         if ((msg->distortion_model == "plumb_bob" || msg->distortion_model == "rational_polynomial") && msg->d.size() >= 5) {
             for (size_t i = 0; i < 5; ++i) { cam.dist_aligned[i] = msg->d[i]; cam.dist_nonzero |= msg->d[i] != 0.0; }
+        cam.dist_r2_max = distortionR2Max(cam.dist_aligned);
             if (msg->distortion_model == "rational_polynomial" && msg->d.size() >= 8 && (msg->d[5] != 0.0 || msg->d[6] != 0.0 || msg->d[7] != 0.0))
                 RCLCPP_WARN_ONCE(this->get_logger(), "[%s] rational_polynomial k4-k6 ignored by the scan leaf projection", cam.name.c_str());
         } else if (!msg->d.empty() && std::any_of(msg->d.begin(), msg->d.end(), [](double x) { return x != 0.0; })) {
@@ -2665,14 +2676,15 @@ private:
                 if (cam.dist_nonzero) {
                     const auto& k = cam.dist_aligned;   // k1 k2 p1 p2 k3
                     const double r2 = x * x + y * y, rad = 1.0 + r2 * (k[0] + r2 * (k[1] + r2 * k[4]));
+                    if (r2 >= cam.dist_r2_max) return 0;   // outside what the lens model covers
                     const double xd = x * rad + 2.0 * k[2] * x * y + k[3] * (r2 + 2.0 * x * x);
                     const double yd = y * rad + k[2] * (r2 + 2.0 * y * y) + 2.0 * k[3] * x * y;
                     x = xd; y = yd;
                 }
                 const double uf = cam.fx_aligned * x + cam.skew_aligned * y + cam.cx_aligned, vf = cam.fy_aligned * y + cam.cy_aligned;
-                if (uf < 0.0 || vf < 0.0) return 0;
+                // compared before the conversion: a value beyond the int range (or NaN) turns negative and would read outside the mask
+                if (!(uf >= 0.0 && vf >= 0.0 && uf < w && vf < h)) return 0;
                 const int u = static_cast<int>(uf), v = static_cast<int>(vf);
-                if (u >= w || v >= h) return 0;
                 if (depth) *depth = pc.z();
                 return data[static_cast<size_t>(v) * stepElems + static_cast<size_t>(u)];
             };
