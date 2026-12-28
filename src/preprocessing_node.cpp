@@ -225,6 +225,8 @@
 #include <vector>
 #include <memory>
 #include "sins/ground_grid.hpp"
+#include "sins/scan_time.hpp"
+#include "sins/time_offset.hpp"
 #include "sins/stamp_history.hpp"
 #include <map>
 #include "sins/range_image.hpp"
@@ -433,6 +435,19 @@ public:
         // evaluations the best is used if it beats the current one by more than 1% of a mask width and 3 standard errors (after 50 evaluations per candidate), and lies at least
         // 4% of a mask width below the mean of all candidates (a clear minimum, not noise on a flat curve).
         yolo_scan_leaf_offset_auto_ = this->declare_parameter("yolo_scan_leaf_offset_auto", false);
+        // lidar_point_time (default false = off): the scan is not taken as one instant. Every point is brought from the pose the robot had when
+        // it was taken (its own "time" field, see sins/scan_time.hpp) to the pose of the stamp, before anything else reads the scan, and the
+        // table direction -> instant goes out on /sins/lidar/point_time for dbscan_detector_node (fusion_lidar_instant). The image of a scan
+        // leaf is then chosen for the instant at which the LiDAR looks where the camera looks.
+        // lidar_time_offset [s] (default 0; only with lidar_point_time): added to the instant of every point. For a sensor whose stamp is
+        // wrong by a known, measured time, e.g. -0.08 for CODa's 3d_comp scans (eval/scripts/analysis/scan_skew.py), which have no time per point.
+        lidar_point_time_ = this->declare_parameter("lidar_point_time", false);
+        lidar_time_offset_ = this->declare_parameter("lidar_time_offset", 0.0);
+        if (lidar_point_time_) pub_point_time_ = this->create_publisher<sensor_msgs::msg::LaserScan>("/sins/lidar/point_time", rclcpp::QoS(10).reliable());
+        // camera_time_offset_auto (default false = off; needs yolo_scan_leaf, camera_pose_at_stamp): the time offset of every camera is measured
+        // on the still scene while the robot turns (sins/time_offset.hpp) and added to its depth_time_offset and image_time_offset, once its
+        // standard error is under 10 ms and it is above 20 ms and 3 standard errors. A camera without enough evidence is left as it is.
+        camera_time_offset_auto_ = this->declare_parameter("camera_time_offset_auto", false);
         // Depth window of a leaf: false = the most populated depth cluster in the box (indoor: dense depth, the
         // object fills its box); true = the nearest cluster with at least yolo_leaf_min_points points (see
         // depthModeValleyWindow), for sparse LiDAR leaves of thin far objects whose box shows mostly background.
@@ -907,6 +922,103 @@ private:
     double yolo_scan_leaf_time_offset_{0.0};
     bool yolo_scan_leaf_motion_comp_{true};
     bool yolo_scan_leaf_offset_auto_{false};
+    bool lidar_point_time_{false}, camera_time_offset_auto_{false};
+    double lidar_time_offset_{0.0};
+    rclcpp::Publisher<sensor_msgs::msg::LaserScan>::SharedPtr pub_point_time_;
+    sins::StampHistory<sins::ScanTimeTable> scan_time_hist_;
+    std::map<std::string, sins::TimeOffsetEstimator> time_offset_est_;
+    size_t point_time_scans_{0}, point_time_none_{0};
+    double point_time_ms_{0.0}, point_time_shift_{0.0};
+
+    // instant, relative to the stamp of scan t, at which the LiDAR looks where the camera looks (0 with lidar_point_time off)
+    double lidarInstantOf(CameraStream& cam, double t) {
+        const auto* tab = lidar_point_time_ ? scan_time_hist_.at(t, 0.0) : nullptr;
+        Eigen::Matrix4d T;
+        if (!tab || cam.leaf_frame_id.empty() || !computeGlobalDepthTransform(cam, cam.leaf_frame_id, cam.leaf_is_native, T, t)) return 0.0;
+        return tab->at(T(0, 2), T(1, 2));
+    }
+
+    // lidar_point_time (see the parameter): every point from the pose at its own instant to the pose of the stamp, in the sensor's frame
+    void alignScan(const sensor_msgs::msg::PointCloud2& msg, pcl::PointCloud<pcl::PointXYZ>& cloud, const Eigen::Matrix4d& T_gb) {
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<float> rel;
+        if (!sins::pointTimes(msg, rel) || rel.size() != cloud.points.size()) {
+            ++point_time_none_;
+            if (lidar_time_offset_ == 0.0) {
+                RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000, "lidar_point_time: the scan has no usable time per point and lidar_time_offset is 0: taken as one instant");
+            }
+            rel.assign(cloud.points.size(), 0.0f);
+        }
+        if (rel.empty()) return;
+        const double stamp = stampSec(msg.header.stamp);
+        float lo = rel[0], hi = rel[0];
+        for (float r : rel) { lo = std::min(lo, r); hi = std::max(hi, r); }
+        constexpr double kStep = 0.002;            // one pose every 2 ms: at 2 rad/s and 25 m, 5 cm between neighbours at the most
+        const int n = static_cast<int>((hi - lo) / kStep) + 1;
+        const Eigen::Matrix4d T_gl = T_gb * T_base_lidar_, inv = T_gl.inverse();
+        std::vector<Eigen::Matrix4f> M(static_cast<size_t>(n));
+        for (int k = 0; k < n; ++k)
+            M[k] = (inv * poseInterp(stamp + lidar_time_offset_ + lo + (n > 1 ? (k + 0.5) * kStep : 0.0)) * T_base_lidar_).cast<float>();
+        std::vector<float> az, at;
+        az.reserve(rel.size() / 8 + 1); at.reserve(rel.size() / 8 + 1);
+        for (size_t i = 0; i < rel.size(); ++i) {
+            auto& p = cloud.points[i];
+            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) continue;
+            const Eigen::Matrix4f& T = M[static_cast<size_t>(std::clamp(static_cast<int>((rel[i] - lo) / kStep), 0, n - 1))];
+            const Eigen::Vector3f q = T.topLeftCorner<3, 3>() * Eigen::Vector3f(p.x, p.y, p.z) + T.topRightCorner<3, 1>();
+            p.x = q.x(); p.y = q.y(); p.z = q.z();
+            if (i % 8 == 0 && q.head<2>().norm() > 1.0f) {
+                const Eigen::Vector3d g = T_gl.topLeftCorner<3, 3>() * q.cast<double>() + T_gl.topRightCorner<3, 1>() - T_gb.topRightCorner<3, 1>();
+                az.push_back(static_cast<float>(std::atan2(g.y(), g.x())));
+                at.push_back(static_cast<float>(rel[i] + lidar_time_offset_));
+            }
+        }
+        sins::ScanTimeTable tab;
+        tab.build(az, at);
+        if (!tab.empty()) {
+            std_msgs::msg::Header h = msg.header;
+            h.frame_id = global_frame_;
+            pub_point_time_->publish(tab.toMsg(h));
+            scan_time_hist_.push(stamp, tab);
+        }
+        const Eigen::Matrix3f R = M[0].topLeftCorner<3, 3>();
+        point_time_shift_ += std::abs(std::atan2(R(1, 0), R(0, 0))) * 180.0 / M_PI;
+        point_time_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (++point_time_scans_ % 100 == 0)
+            RCLCPP_INFO(get_logger(), "lidar_point_time: %zu scans (%zu without time per point), instants %+.0f..%+.0f ms from the stamp, yaw taken out of the oldest points %.2f deg on average, %.2f ms per scan",
+                        point_time_scans_, point_time_none_, 1e3 * (lo + lidar_time_offset_), 1e3 * (hi + lidar_time_offset_),
+                        point_time_shift_ / point_time_scans_, point_time_ms_ / point_time_scans_);
+    }
+
+    void pushPose(double ts, const Eigen::Matrix4d& T) {
+        if (!pose_hist_.empty() && ts < pose_hist_.back().first - 1.0) pose_hist_.clear();   // clock jumped back (bag loop)
+        if (pose_hist_.empty() || ts > pose_hist_.back().first) pose_hist_.emplace_back(ts, T);
+        while (pose_hist_.size() > 30) pose_hist_.pop_front();
+    }
+
+    // camera_time_offset_auto (see the parameter): one more processed camera cloud, global frame
+    void measureTimeOffset(CameraStream& cam, const pcl::PointCloud<pcl::PointXYZ>& cloud, double t) {
+        const pcl::PointCloud<pcl::PointXYZ>* scan = nullptr;
+        double best = 0.06;
+        for (const auto& [ts, c] : lidar_leaf_ring_)
+            if (std::abs(ts - t) < best) { best = std::abs(ts - t); scan = c.get(); }
+        if (!scan || pose_hist_.size() < 3) return;
+        const Eigen::Matrix4d A = poseInterp(t - 0.1), B = poseInterp(t);
+        const Eigen::Matrix3d R = A.topLeftCorner<3, 3>().transpose() * B.topLeftCorner<3, 3>();
+        auto& e = time_offset_est_[cam.name];
+        if (!e.add(cloud, *scan, Eigen::Vector2d(B(0, 3), B(1, 3)), std::atan2(R(1, 0), R(0, 0)) / 0.1)) return;
+        double tau = 0.0, se = 0.0;
+        const bool ready = e.estimate(tau, se);
+        if (e.used() % 10 == 0)
+            RCLCPP_INFO(get_logger(), "[%s] time offset left: %+.0f ms +- %.0f (%zu frames)%s", cam.name.c_str(), 1e3 * tau, 1e3 * se, e.used(), ready ? "" : ", not ready");
+        if (!ready || std::abs(tau) < 0.02 || std::abs(tau) < 3.0 * se) return;
+        if (std::abs(cam.depth_time_offset + tau) > 0.5) { e.clear(); return; }
+        cam.depth_time_offset += tau;
+        cam.image_time_offset += tau;
+        RCLCPP_INFO(get_logger(), "[%s] time offset measured %+.0f ms +- %.0f on %zu frames: depth_time_offset now %+.0f ms, image_time_offset %+.0f ms",
+                    cam.name.c_str(), 1e3 * tau, 1e3 * se, e.used(), 1e3 * cam.depth_time_offset, 1e3 * cam.image_time_offset);
+        e.clear();
+    }
     rclcpp::TimerBase::SharedPtr scan_leaf_timer_;
     // latest LiDAR scan after the floor/roof crop (global frame), kept for yolo_leaf_lidar_beyond_depth_
     pcl::PointCloud<pcl::PointXYZ> lidar_leaf_cloud_;
@@ -1049,7 +1161,11 @@ private:
     // T_global_base at time t (camera_pose_at_stamp): interpolation between the two bracketing LiDAR-synced poses
     // (translation linear, rotation along the relative axis), extrapolation by at most one pose interval.
     Eigen::Matrix4d poseAt(double t) const {
-        if (!camera_pose_at_stamp_ || t <= 0.0 || pose_hist_.size() < 2) return T_global_base_latest_;
+        if (!camera_pose_at_stamp_ || t <= 0.0) return T_global_base_latest_;
+        return poseInterp(t);
+    }
+    Eigen::Matrix4d poseInterp(double t) const {
+        if (pose_hist_.size() < 2) return pose_hist_.empty() ? T_global_base_latest_ : pose_hist_.back().second;
         size_t i = 1;
         while (i + 1 < pose_hist_.size() && pose_hist_[i].first < t) ++i;
         const auto& a = pose_hist_[i - 1];
@@ -2339,7 +2455,7 @@ private:
     void resolveScanLeaves(CameraStream& cam) {
         while (!cam.pending_scans.empty()) {
             const auto& f = cam.pending_scans.front();
-            const double tt = f.t + yolo_scan_leaf_time_offset_;   // when the LiDAR looks where the camera looks
+            const double tt = f.t + yolo_scan_leaf_time_offset_ + lidarInstantOf(cam, f.t);   // when the LiDAR looks where the camera looks
             vision_msgs::msg::Detection2DArray::ConstSharedPtr det;
             double newest = -1e18;
             const double io = cam.image_time_offset;
@@ -2561,7 +2677,7 @@ private:
                 return data[static_cast<size_t>(v) * stepElems + static_cast<size_t>(u)];
             };
             // moving YOLO tracks: where each was at the image instant relative to the LiDAR instant
-            const double dt_img = stampSec(det->header.stamp) + cam.image_time_offset - (f.t + yolo_scan_leaf_time_offset_);
+            const double dt_img = stampSec(det->header.stamp) + cam.image_time_offset - (f.t + yolo_scan_leaf_time_offset_ + lidarInstantOf(cam, f.t));
             std::vector<std::pair<int32_t, Eigen::Vector3d>> moving;   // (label, shift p_image - p_lidar)
             if (yolo_scan_leaf_motion_comp_)
                 for (const auto& [label, info] : byLabel) {
@@ -2996,6 +3112,7 @@ private:
             processed_out.header.stamp = stamp;
             processed_out.header.frame_id = global_frame_;
             cam.pub_depth_processed->publish(processed_out);
+            if (camera_time_offset_auto_) measureTimeOffset(cam, depth_final, stampSec(stamp));
         }
     }
 
@@ -3033,6 +3150,11 @@ private:
 
         pcl::PointCloud<pcl::PointXYZ> raw_cloud;
         pcl::fromROSMsg(*lidar_msg, raw_cloud);
+        if (lidar_point_time_) {
+            const Eigen::Matrix4d T_gb = odomToGlobalBase(odom_msg);
+            pushPose(stampSec(odom_msg->header.stamp), T_gb);
+            alignScan(*lidar_msg, raw_cloud, T_gb);
+        }
 
         // Pass 1 (sensor frame, cheap): validity + local range crop, then a deterministic
         // voxel-centroid in two range bands (lidar_voxel_near_ up to lidar_voxel_split_range_,
@@ -3151,12 +3273,7 @@ private:
         // period stale for it, which is fine for a floor/wall crop.
         T_global_base_latest_ = T_global_base;
         has_odom_ = true;
-        {
-            const double ts = stampSec(odom_msg->header.stamp);
-            if (!pose_hist_.empty() && ts < pose_hist_.back().first - 1.0) pose_hist_.clear();   // clock jumped back (bag loop)
-            if (pose_hist_.empty() || ts > pose_hist_.back().first) pose_hist_.emplace_back(ts, T_global_base);
-            while (pose_hist_.size() > 30) pose_hist_.pop_front();
-        }
+        pushPose(stampSec(odom_msg->header.stamp), T_global_base);
 
         // ground_model "grid": this scan (all of it, before any crop: the floor band is what it needs) + the latest
         // camera depth points grow the height map the crops below use.

@@ -1,0 +1,13 @@
+coda_v4slx = scan leaf, fixed offsets measured with GT (stereo 0, front 0), estimator off; for every CODa sequence except 10
+coda_v4slg = coda_v4slxr + yolo_refine_cut_gated (11/12)
+coda_v8ps = coda_v4slg + pair_split_min_length 1.05 m (19/12; detector pair split, tracker = G0)
+coda_v8ps2 = coda_v8ps + pair_split_moving_radius 0.8 m (19/12; cut only at a moving track)
+coda_v10vb = coda_v8ps2 + track_vehicle_box (23/12; published vehicle boxes completed, output only)
+coda_v11vl = coda_v10vb + track_vehicle_box_fit, _reach, _unite (23/12; output only)
+coda_v12ml = coda_v11vl + track_vehicle_min_length 1.0 m (23/12; output only)
+coda_v13oc = coda_v12ml + track_occupied_share 0.8 (24/12; output only; tracker listens to /sins/lidar/above_ground)
+coda_v14bh = coda_v13oc + track_bike_max_height 1.5 m (24/12; output only)
+coda_v17sp = coda_v14bh + sampling_by_position (static_structures), YOLO warmup + pending_frames 3, fusion_camera_wait, depth_pair_by_stamp, depth_cloud_reliable, depth_from_image, static_structures_min_age 0.08, state_at_stamp, marker_data_stamp, ground_grid_camera_min_age 0.08 (25/12; development base from 25/12: repeatable runs)
+coda_v19pb = coda_v17sp + track_points_by_box (27/12; the motion vote gets its points by design)
+street_v19pb = coda_v19pb with the sensor values of the street recording (the keys on which mdp_street_vjsye2 and coda_vjsye2 differ) (28/12)
+street_v20ti = street_v19pb + lidar_point_time, fusion_lidar_instant, fusion_camera_motion_comp, camera_time_offset_auto (28/12; every sensor at its own instant)
