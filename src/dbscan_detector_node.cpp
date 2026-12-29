@@ -70,6 +70,7 @@ using sins::Obb;
 namespace {
 
 struct SourceResult {
+    size_t small_kept = 0;   // clusters below min_box_volume kept by small_cluster_track_margin
     std::vector<Obb> boxes;
     std::vector<std::vector<int>> box_points;   // indices into pts of each kept box's cluster
     std::vector<std::string> box_class;         // YOLO class name per box, only set for "<camera>_yolo" leaf sources (else empty)
@@ -112,6 +113,15 @@ struct SplitParams {
     double split_height = 0.7;    // [m] height above the local ground separating the low plateau from the tall part
     double tall_height = 1.0;     // [m] a part above split_height is a tall object only if it reaches this height
     double column_margin = 0.15;  // [m] low points closer than this (in the horizontal plane) to a tall part belong to its column
+};
+
+// small_cluster_track_margin: footprint where a published agent (dynamic or potentially dynamic track) is expected at the time of a cloud
+struct ExpectedPlace {
+    double x, y, c, s, hl, hw;   // centre, cos/sin of the yaw, half sides already grown by the margin
+    bool holds(double px, double py) const {
+        const double dx = px - x, dy = py - y;
+        return std::abs(c * dx + s * dy) <= hl && std::abs(-s * dx + c * dy) <= hw;
+    }
 };
 
 struct FloorPlane {
@@ -160,6 +170,11 @@ public:
         if (max_ext.size() == 3) max_extent_ = Eigen::Vector3d(max_ext[0], max_ext[1], max_ext[2]);
         max_volume_ = declare_parameter<double>("max_box_volume", 12.0);
         min_volume_ = declare_parameter<double>("min_box_volume", 1e-3);
+        // small_cluster_track_margin [m] (default -1 = off; 29/12): min_box_volume judges a volume, but a sensor sees one side only: a person half hidden
+        // is a thin surface with almost no volume and is dropped, although its points passed the clustering. From 0 up, a cluster below min_box_volume is
+        // kept if its centre lies in the box of a published agent (dynamic or potentially dynamic track of the last 0.5 s, moved on to the
+        // stamp of the cloud with its velocity if dynamic) grown by this margin. Elsewhere the limit stays: most small clusters are clutter.
+        small_track_margin_ = declare_parameter<double>("small_cluster_track_margin", -1.0);
         stats_period_ = declare_parameter<double>("stats_log_period_sec", 5.0);
 
         pub_markers_ = create_publisher<visualization_msgs::msg::MarkerArray>(
@@ -506,7 +521,8 @@ public:
         wall_markers_sub_ = create_subscription<visualization_msgs::msg::MarkerArray>(
             "/sins/static_structures/wall_markers", rclcpp::QoS(10),
             [this](const visualization_msgs::msg::MarkerArray::ConstSharedPtr msg) { onWallMarkers(msg); });
-        if (fusion_late_leaves_motion_comp_ || pair_split_moving_radius_ > 0.0 || fusion_camera_motion_comp_ || fusion_lidar_instant_ || fusion_camera_to_lidar_)
+        if (fusion_late_leaves_motion_comp_ || pair_split_moving_radius_ > 0.0 || fusion_camera_motion_comp_ || fusion_lidar_instant_ || fusion_camera_to_lidar_ ||
+            small_track_margin_ >= 0.0)
             tracks_sub_ = create_subscription<vision_msgs::msg::Detection3DArray>(
                 tracks_topic_, rclcpp::QoS(10), [this](const vision_msgs::msg::Detection3DArray::ConstSharedPtr msg) {
                     tracks_.clear();
@@ -518,6 +534,7 @@ public:
                                            Eigen::Vector3d(v.x, v.y, v.z), d.results[0].hypothesis.class_id == "dynamic",
                                            Eigen::Vector3d(d.bbox.size.x, d.bbox.size.y, d.bbox.size.z),
                                            Eigen::Quaterniond(d.bbox.center.orientation.w, d.bbox.center.orientation.x, d.bbox.center.orientation.y, d.bbox.center.orientation.z)});
+                        if (small_track_margin_ >= 0.0 && d.results[0].hypothesis.class_id != "static") agents_[d.id] = {tracks_.back(), tracks_stamp_};
                         if (!fusion_camera_to_lidar_) continue;
                         auto [it, fresh] = shift_weight_.emplace(d.id, std::make_pair(0.0, tracks_stamp_));
                         auto& [w, t] = it->second;
@@ -525,6 +542,8 @@ public:
                         w = std::clamp(w + (tracks_.back().dynamic ? dt : -dt) / kShiftRamp, 0.0, 1.0); t = tracks_stamp_;
                         tracks_.back().weight = w;
                     }
+                    for (auto it = agents_.begin(); it != agents_.end();)
+                        it = std::abs(tracks_stamp_ - it->second.second) > kExpectedMaxAge ? agents_.erase(it) : std::next(it);
                     for (auto it = shift_weight_.begin(); it != shift_weight_.end();)
                         it = std::abs(tracks_stamp_ - it->second.second) > 2.0 ? shift_weight_.erase(it) : std::next(it);
                     if (fusion_camera_motion_comp_ || fusion_lidar_instant_ || fusion_camera_to_lidar_) tracks_hist_.push(tracks_stamp_, tracks_);
@@ -694,7 +713,8 @@ private:
     static SourceResult cluster(const sensor_msgs::msg::PointCloud2::ConstSharedPtr& cloud, const EpsRange& eps, int min_pts,
                                 const Eigen::Vector3d& origin,
                                 bool yaw_only, const Eigen::Vector3d& max_extent, double max_volume, double min_volume,
-                                const std::vector<FloorPlane>& planes, const SplitParams& split) {
+                                const std::vector<FloorPlane>& planes, const SplitParams& split,
+                                const std::vector<ExpectedPlace>& expected = {}) {
         SourceResult res;
         if (!cloud) return res;
         const auto t0 = std::chrono::steady_clock::now();
@@ -737,7 +757,11 @@ private:
                 up = localUp(planes, c / static_cast<double>(idx.size()));
             }
             Obb box = sins::computeObb(res.pts, idx, yaw_only, up);
-            if (box.volume() < min_volume || box.volume() > max_volume) continue;
+            if (box.volume() > max_volume) continue;
+            if (box.volume() < min_volume) {
+                if (std::none_of(expected.begin(), expected.end(), [&](const ExpectedPlace& e) { return e.holds(box.center.x(), box.center.y()); })) continue;
+                ++res.small_kept;
+            }
             if (yaw_only) {
                 // Box z axis = local up: size.z is the height above the local ground plane, x/y the footprint.
                 const double h0 = std::max(box.size.x(), box.size.y()), h1 = std::min(box.size.x(), box.size.y());
@@ -878,7 +902,8 @@ private:
         eps.near *= cam.eps_scale;
         eps.far *= cam.eps_scale;
         auto res = std::make_shared<SourceResult>(cluster(cloud, eps, camera_min_points_, origin_, yaw_only_, max_extent_,
-                                                          max_volume_, min_volume_, floor_planes_, split_));
+                                                          max_volume_, min_volume_, floor_planes_, split_, expectedPlaces(stampSec(cloud->header.stamp))));
+        small_kept_ += res->small_kept;
         cam.pub->publish(toDetections(cam.name, res->boxes, cloud->header));
         publishMarkers(cam.name, color_idx, res->boxes, cloud->header);
         publishClusterCloud(cam.cloud_pub, *res, cloud->header, color_idx);
@@ -987,7 +1012,10 @@ private:
         }
         selectState(stampSec(lidar->header.stamp));
         auto res = std::make_shared<SourceResult>(cluster(lidar, lidar_eps_, lidar_min_points_, origin_, yaw_only_, max_extent_,
-                                                          max_volume_, min_volume_, floor_planes_, split_));
+                                                          max_volume_, min_volume_, floor_planes_, split_, expectedPlaces(stampSec(lidar->header.stamp))));
+        small_kept_ += res->small_kept;
+        if (small_track_margin_ >= 0.0 && ++small_scans_ % 100 == 0)
+            RCLCPP_INFO(get_logger(), "small clusters kept where an agent is expected: %zu in %zu scans (total)", small_kept_, small_scans_);
         lidar_pub_->publish(toDetections("lidar", res->boxes, lidar->header));
         publishMarkers("lidar", 0, res->boxes, lidar->header);
         publishClusterCloud(lidar_cloud_pub_, *res, lidar->header, 0);
@@ -1074,6 +1102,10 @@ private:
     static constexpr double kShiftRamp = 1.0;   // [s]
     std::map<std::string, std::pair<double, double>> shift_weight_;   // track -> (weight, stamp)
     std::vector<TrackState> tracks_;
+    static constexpr double kExpectedMaxAge = 0.5;   // [s] small_cluster_track_margin
+    std::map<std::string, std::pair<TrackState, double>> agents_;   // published agents: track -> (last state, its stamp)
+    double small_track_margin_{-1.0};
+    size_t small_kept_ = 0, small_scans_ = 0;
     sins::StampHistory<std::vector<TrackState>> tracks_hist_;      // fusion_camera_motion_comp: tracks by scan stamp
     bool fusion_camera_announced_{false}, fusion_camera_motion_comp_{false};
     double fusion_camera_motion_margin_{0.3};
@@ -1317,6 +1349,21 @@ private:
             shift += sh.norm();
         }
         return moved;
+    }
+
+    // see small_cluster_track_margin
+    std::vector<ExpectedPlace> expectedPlaces(double stamp) const {
+        std::vector<ExpectedPlace> out;
+        for (const auto& [id, a] : agents_) {
+            const TrackState& t = a.first;
+            const double dt = stamp - a.second;
+            if (std::abs(dt) > kExpectedMaxAge) continue;
+            const Eigen::Vector3d q = t.dynamic ? Eigen::Vector3d(t.pos + t.vel * dt) : t.pos;
+            const Eigen::Vector3d ax = t.rot.normalized().toRotationMatrix().col(0);
+            const double n = std::max(1e-6, std::hypot(ax.x(), ax.y()));
+            out.push_back({q.x(), q.y(), ax.x() / n, ax.y() / n, 0.5 * t.size.x() + small_track_margin_, 0.5 * t.size.y() + small_track_margin_});
+        }
+        return out;
     }
 
     // fusion_lidar_instant (see the parameter's comment)
