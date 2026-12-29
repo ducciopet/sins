@@ -290,6 +290,8 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include "sins/stamp_history.hpp"
+#include "sins/scan_time.hpp"
 #include "sins/range_image.hpp"
 #include "sins/vehicle_box.hpp"
 
@@ -1482,6 +1484,13 @@ public:
             sub_above_ = create_subscription<sensor_msgs::msg::PointCloud2>(
                 "/sins/lidar/above_ground", rclcpp::QoS(10),
                 [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr& msg) { keepAboveGround(msg); });
+        // track_publish_at_stamp (default false = off; needs lidar_point_time in preprocessing): the LiDAR saw each object when its turn passed there,
+        // up to 100 ms before the stamp the message carries. The published box of a moving track is carried on by its velocity to the stamp.
+        // Output only (ObstacleArray and its markers), last of all: /sins/tracker/tracks, which other nodes read back, stays where it was measured.
+        publish_at_stamp_ = declare_parameter<bool>("track_publish_at_stamp", false);
+        if (publish_at_stamp_)
+            sub_point_time_ = create_subscription<sensor_msgs::msg::LaserScan>("/sins/lidar/point_time", rclcpp::QoS(10),
+                [this](const sensor_msgs::msg::LaserScan::ConstSharedPtr m) { point_time_hist_.push(stampSec(m->header.stamp), sins::ScanTimeTable::fromMsg(*m)); });
         sub_ = create_subscription<vision_msgs::msg::Detection3DArray>(
             "/sins/dbscan_detector/fused/detections3d", rclcpp::QoS(10),
             [this](const vision_msgs::msg::Detection3DArray::ConstSharedPtr& msg) { onFused(msg); });
@@ -4117,11 +4126,37 @@ private:
         if (occupied_share_ > 0.0 && lidar_tf_ok_) dropOccupied(header, obstacles, markers, cls);
         if (vehicle_min_length_ > 0.0) dropShortVehicles(rclcpp::Time(header.stamp).seconds(), obstacles, markers, cls);
         if (bike_max_height_ > 0.0) dropTallBikes(obstacles, markers, cls);
+        if (publish_at_stamp_ && lidar_tf_ok_) carryToStamp(stampSec(header.stamp), obstacles, markers);
         pub_markers_->publish(markers);
         pub_obstacles_->publish(obstacles);
     }
 
     // track_bike_max_height
+    // track_publish_at_stamp (see the parameter)
+    void carryToStamp(double t, jo_msgs::msg::ObstacleArray& msg, visualization_msgs::msg::MarkerArray& markers) {
+        sensor_msgs::msg::LaserScan m;
+        rclcpp::MessageInfo info;
+        while (sub_point_time_->take(m, info)) point_time_hist_.push(stampSec(m.header.stamp), sins::ScanTimeTable::fromMsg(m));   // arrived in the meantime
+        const auto* tab = point_time_hist_.at(t, 0.0);
+        if (!tab || tab->empty() || t - point_time_hist_.stampAt(t, 0.0) > 0.35) ++carry_no_table_;
+        else
+            for (auto& o : msg.obstacles) {
+                if (o.status != jo_msgs::msg::Obstacle::STATUS_DYNAMIC) continue;
+                const double dt = -tab->at(o.pose.position.x - lidar_origin_.x(), o.pose.position.y - lidar_origin_.y());
+                const double dx = o.twist.linear.x * dt, dy = o.twist.linear.y * dt;
+                o.pose.position.x += dx; o.pose.position.y += dy;
+                for (auto& k : markers.markers) {
+                    if (k.id != static_cast<int>(o.track_id) || k.ns.rfind("tracks", 0) != 0 || k.action != visualization_msgs::msg::Marker::ADD) continue;
+                    if (k.points.empty()) { k.pose.position.x += dx; k.pose.position.y += dy; }
+                    for (auto& p : k.points) { p.x += dx; p.y += dy; }
+                }
+                ++carried_; carried_ms_ += 1e3 * dt; carried_m_ += std::hypot(dx, dy);
+            }
+        if (++carry_ticks_ % 100 == 0)
+            RCLCPP_INFO(get_logger(), "published at the stamp: %ld boxes carried on by %.0f ms, %.1f cm on average; %ld of %ld ticks without a table of instants",
+                        carried_, carried_ ? carried_ms_ / carried_ : 0.0, carried_ ? 100.0 * carried_m_ / carried_ : 0.0, carry_no_table_, carry_ticks_);
+    }
+
     void dropTallBikes(jo_msgs::msg::ObstacleArray& msg, visualization_msgs::msg::MarkerArray& markers, const std::map<int, std::string>& cls) {
         std::vector<jo_msgs::msg::Obstacle> kept;
         for (auto& o : msg.obstacles) {
@@ -4452,6 +4487,11 @@ private:
     }
 
     std::string global_frame_;
+    bool publish_at_stamp_{false};
+    rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr sub_point_time_;
+    sins::StampHistory<sins::ScanTimeTable> point_time_hist_;
+    long carried_{0}, carry_no_table_{0}, carry_ticks_{0};
+    double carried_ms_{0.0}, carried_m_{0.0};
     bool vehicle_box_{false}, vehicle_box_fit_{false}, vehicle_box_reach_{false};
     long vehicle_refitted_{0}, vehicle_no_points_{0};
     double vehicle_ms_{0}, vehicle_ms_max_{0};

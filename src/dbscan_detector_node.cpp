@@ -312,8 +312,15 @@ public:
         // fusion_lidar_instant (default false = off; needs lidar_point_time in preprocessing): the same for the clusters of the LiDAR and for the
         // leaves cut from the scan: what lies in a direction was taken at the instant at which the turn passed there, not at the stamp. With
         // fusion_camera_motion_comp everything that is joined, and the measure the tracker gets, then refers to one instant, the stamp of the scan.
+        // NOT TO BE USED (28/12, Marina di Pisa: recall 67.9 -> 64.4%): only clusters on a track already called moving are shifted, so the object
+        // jumps back when the label goes and looks slower just when the tracker decides. Kept to repeat that test; see fusion_camera_to_lidar.
         fusion_lidar_instant_ = declare_parameter<bool>("fusion_lidar_instant", false);
-        if (fusion_lidar_instant_)
+        // fusion_camera_to_lidar (default false = off): the LiDAR clusters stay where they were measured; a camera cluster is moved from the
+        // instant of its frame to the instant at which the turn passed over that place (stamp + /sins/lidar/point_time; without a table, the
+        // stamp), by the velocity of the track it lies on. Only tracks called moving: still ones carry false velocities (10_w2: median 0.5 m/s).
+        // The shift does not switch with the label, which would make the object jump: it grows and fades over kShiftRamp = 1 s. The published boxes are brought to the stamp by tracker_node (track_publish_at_stamp).
+        fusion_camera_to_lidar_ = declare_parameter<bool>("fusion_camera_to_lidar", false);
+        if (fusion_lidar_instant_ || fusion_camera_to_lidar_)
             point_time_sub_ = create_subscription<sensor_msgs::msg::LaserScan>("/sins/lidar/point_time", rclcpp::QoS(10).reliable(),
                 [this](const sensor_msgs::msg::LaserScan::ConstSharedPtr m) { scan_time_hist_.push(stampSec(m->header.stamp), sins::ScanTimeTable::fromMsg(*m)); });
         // fusion_camera_motion_cameras: only these cameras (default empty = all). List the ones whose capture time has been measured: with an
@@ -499,7 +506,7 @@ public:
         wall_markers_sub_ = create_subscription<visualization_msgs::msg::MarkerArray>(
             "/sins/static_structures/wall_markers", rclcpp::QoS(10),
             [this](const visualization_msgs::msg::MarkerArray::ConstSharedPtr msg) { onWallMarkers(msg); });
-        if (fusion_late_leaves_motion_comp_ || pair_split_moving_radius_ > 0.0 || fusion_camera_motion_comp_ || fusion_lidar_instant_)
+        if (fusion_late_leaves_motion_comp_ || pair_split_moving_radius_ > 0.0 || fusion_camera_motion_comp_ || fusion_lidar_instant_ || fusion_camera_to_lidar_)
             tracks_sub_ = create_subscription<vision_msgs::msg::Detection3DArray>(
                 tracks_topic_, rclcpp::QoS(10), [this](const vision_msgs::msg::Detection3DArray::ConstSharedPtr msg) {
                     tracks_.clear();
@@ -511,8 +518,16 @@ public:
                                            Eigen::Vector3d(v.x, v.y, v.z), d.results[0].hypothesis.class_id == "dynamic",
                                            Eigen::Vector3d(d.bbox.size.x, d.bbox.size.y, d.bbox.size.z),
                                            Eigen::Quaterniond(d.bbox.center.orientation.w, d.bbox.center.orientation.x, d.bbox.center.orientation.y, d.bbox.center.orientation.z)});
+                        if (!fusion_camera_to_lidar_) continue;
+                        auto [it, fresh] = shift_weight_.emplace(d.id, std::make_pair(0.0, tracks_stamp_));
+                        auto& [w, t] = it->second;
+                        const double dt = std::clamp(tracks_stamp_ - t, 0.0, kShiftRamp);
+                        w = std::clamp(w + (tracks_.back().dynamic ? dt : -dt) / kShiftRamp, 0.0, 1.0); t = tracks_stamp_;
+                        tracks_.back().weight = w;
                     }
-                    if (fusion_camera_motion_comp_ || fusion_lidar_instant_) tracks_hist_.push(tracks_stamp_, tracks_);
+                    for (auto it = shift_weight_.begin(); it != shift_weight_.end();)
+                        it = std::abs(tracks_stamp_ - it->second.second) > 2.0 ? shift_weight_.erase(it) : std::next(it);
+                    if (fusion_camera_motion_comp_ || fusion_lidar_instant_ || fusion_camera_to_lidar_) tracks_hist_.push(tracks_stamp_, tracks_);
                 });
         lidar_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
             lidar_topic_, rclcpp::SensorDataQoS(),
@@ -1054,15 +1069,19 @@ private:
     struct TrackState {
         Eigen::Vector3d pos, vel; bool dynamic = false;
         Eigen::Vector3d size = Eigen::Vector3d::Zero(); Eigen::Quaterniond rot = Eigen::Quaterniond::Identity();
+        double weight = 0.0;   // fusion_camera_to_lidar: share of the shift, 0..1
     };
+    static constexpr double kShiftRamp = 1.0;   // [s]
+    std::map<std::string, std::pair<double, double>> shift_weight_;   // track -> (weight, stamp)
     std::vector<TrackState> tracks_;
     sins::StampHistory<std::vector<TrackState>> tracks_hist_;      // fusion_camera_motion_comp: tracks by scan stamp
     bool fusion_camera_announced_{false}, fusion_camera_motion_comp_{false};
     double fusion_camera_motion_margin_{0.3};
     std::set<std::string> fusion_camera_motion_cameras_;
-    bool fusion_lidar_instant_{false};
+    bool fusion_lidar_instant_{false}, fusion_camera_to_lidar_{false};
     rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr point_time_sub_;
     sins::StampHistory<sins::ScanTimeTable> scan_time_hist_;
+    size_t cam_comp_no_table_ = 0;
     size_t li_seen_ = 0, li_moved_ = 0, li_scans_ = 0, li_late_ = 0;       // diagnostics
     double li_shift_ = 0.0;
     size_t cam_comp_moved_ = 0, cam_comp_seen_ = 0, cam_comp_scans_ = 0;       // diagnostics
@@ -1270,7 +1289,8 @@ private:
     // (the input is shared with others and never changed).
     template <typename Dt>
     std::shared_ptr<SourceResult> moveToScan(const SourceResult& in, const std::vector<TrackState>& tr, double t_tr, Dt dt_of,
-                                             size_t& n_seen, size_t& n_moved, double& shift) const {
+                                             size_t& n_seen, size_t& n_moved, double& shift, bool ramp = false,
+                                             const std::function<double(const Eigen::Vector3d&)>& target = nullptr) const {
         std::shared_ptr<SourceResult> moved;
         for (size_t b = 0; b < in.boxes.size(); ++b) {
             ++n_seen;
@@ -1279,15 +1299,17 @@ private:
             const TrackState* on = nullptr;
             double best = std::numeric_limits<double>::max();
             for (const auto& t : tr) {
-                if (!t.dynamic) continue;
+                if (ramp ? t.weight <= 0.0 : !t.dynamic) continue;
                 const Eigen::Vector3d d = c - (t.pos + t.vel * (t_c - t_tr));
                 const Eigen::Vector3d q = t.rot.conjugate() * Eigen::Vector3d(d.x(), d.y(), 0.0);
                 if (std::abs(q.x()) > 0.5 * t.size.x() + fusion_camera_motion_margin_ || std::abs(q.y()) > 0.5 * t.size.y() + fusion_camera_motion_margin_ ||
                     std::abs(d.z()) > 0.5 * t.size.z() + fusion_camera_motion_margin_) continue;
                 if (d.head<2>().norm() < best) { best = d.head<2>().norm(); on = &t; }
             }
-            if (!on || std::abs(dt) < 1e-3) continue;
-            const Eigen::Vector3d sh(on->vel.x() * dt, on->vel.y() * dt, 0.0);
+            if (!on) continue;
+            const double go = (target ? dt + target(c) : dt) * (ramp ? on->weight : 1.0);   // instant to reach - instant of the cluster
+            if (std::abs(go) < 1e-3) continue;
+            const Eigen::Vector3d sh(on->vel.x() * go, on->vel.y() * go, 0.0);
             if (!moved) moved = std::make_shared<SourceResult>(in);
             moved->boxes[b].center += sh;
             for (int p : moved->box_points[b]) moved->pts[static_cast<size_t>(p)] += sh.cast<float>();
@@ -1319,8 +1341,11 @@ private:
         }
     }
 
-    // fusion_camera_motion_comp (see the parameter's comment)
+    // fusion_camera_motion_comp, fusion_camera_to_lidar (see the parameters' comments)
     void moveCameraClusters() {
+        const auto* tab = fusion_camera_to_lidar_ ? scan_time_hist_.at(pending_.stamp, 0.0) : nullptr;
+        if (tab && (tab->empty() || pending_.stamp - scan_time_hist_.stampAt(pending_.stamp, 0.0) > 0.35)) tab = nullptr;
+        cam_comp_no_table_ += fusion_camera_to_lidar_ && !tab;
         const auto* tr = tracks_hist_.at(pending_.stamp, 0.08);
         const double t_tr = tracks_hist_.stampAt(pending_.stamp, 0.08);
         if (!tr || pending_.stamp - t_tr > 0.35) return;
@@ -1330,13 +1355,16 @@ private:
             const auto st = pending_.cam_stamp.find(name);
             if (src == pending_.cams.end() || !src->second || st == pending_.cam_stamp.end()) continue;
             const double dt = pending_.stamp - st->second;
-            if (std::abs(dt) < 1e-3) continue;
-            const auto moved = moveToScan(*src->second, *tr, t_tr, [&](const Eigen::Vector3d&) { return dt; }, cam_comp_seen_, cam_comp_moved_, cam_comp_shift_);
+            if (!tab && std::abs(dt) < 1e-3) continue;
+            // moveToScan takes (stamp - instant of the cluster) for the prediction of the track; the shift stops at the LiDAR's instant there
+            const auto lidar_at = [&](const Eigen::Vector3d& c) { return tab ? tab->at(c.x() - origin_.x(), c.y() - origin_.y()) : 0.0; };
+            const auto moved = moveToScan(*src->second, *tr, t_tr, [&](const Eigen::Vector3d&) { return dt; }, cam_comp_seen_, cam_comp_moved_, cam_comp_shift_,
+                                          fusion_camera_to_lidar_, lidar_at);
             if (moved) src->second = moved;
         }
         if (++cam_comp_scans_ % 100 == 0)
-            RCLCPP_INFO(get_logger(), "camera clusters moved to the scan: %zu of %zu, %.1f cm on average (total)", cam_comp_moved_, cam_comp_seen_,
-                        cam_comp_moved_ ? 100.0 * cam_comp_shift_ / static_cast<double>(cam_comp_moved_) : 0.0);
+            RCLCPP_INFO(get_logger(), "camera clusters moved to the scan: %zu of %zu, %.1f cm on average; %zu scans without a table of instants (total)", cam_comp_moved_, cam_comp_seen_,
+                        cam_comp_moved_ ? 100.0 * cam_comp_shift_ / static_cast<double>(cam_comp_moved_) : 0.0, cam_comp_no_table_);
     }
 
     // pair_split (see the parameter's comment)
@@ -1654,7 +1682,7 @@ private:
             late_leaf_age_ms_.clear();
         }
         if (split_masked_ && pending_.lidar) undoMaskedSplits();
-        if (fusion_camera_motion_comp_) moveCameraClusters();
+        if (fusion_camera_motion_comp_ || fusion_camera_to_lidar_) moveCameraClusters();
         if (fusion_lidar_instant_) moveLidarClusters();
         struct Item { unsigned src; const SourceResult* res; size_t idx; };
         std::vector<Item> items;
