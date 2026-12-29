@@ -474,6 +474,8 @@ struct Track {
     // FOV-aware semantic decay state (v1: nonYoloInFovStreak_ / yoloXWidth_ / yoloYWidth_ / yoloBaseMismatchStreak_
     // — see decaySemanticEvidence()'s own comment and the file header's SEMANTIC DECAY section).
     int non_yolo_in_fov_streak = 0;
+    int looks = 0;                             // track_class_recognition_min_share: images with this object in view...
+    std::map<std::string, int> look_hits;      // ...and in how many YOLO had a box of that kind on it
     // MOTION-EARNED PD: published-dynamic ticks of a track that never had a class, and whether that history has
     // earned it the potentially_dynamic label once it stops (see publish()). Revoked like a class (decay below).
     int motion_dynamic_ticks = 0;
@@ -1199,6 +1201,14 @@ public:
         // leaves the radius the object has gone from that spot and the anchor is erased; only when the carrier dies
         // on the spot (occlusion, lost fragment) the anchor stays valid for track_class_anchor_ttl, as before.
         class_anchor_carrier_ = declare_parameter<bool>("track_class_anchor_carrier", false);
+        // A class held in memory must have been recognised in a minimum share of the looks (0 = off, as before; 29/12). The memory of
+        // a place counts as evidence of the class even while the camera looks there and YOLO sees nothing, so it gives back a
+        // class that the decay has just cleared, and once out of view the class stays until the track dies. Every new YOLO image with the
+        // track in it is a look, a 2D box of the same kind on it a hit (see countLook). From track_class_recognition_min_looks
+        // looks on, with fewer hits than this share: the place neither holds nor gives the class (its memory there is void), and an object
+        // leaving the image without evidence loses it. Fewer looks: as before.
+        class_rec_min_share_ = declare_parameter<double>("track_class_recognition_min_share", 0.0);
+        class_rec_min_looks_ = declare_parameter<int>("track_class_recognition_min_looks", 10);
         // Height term of the association (see the candidate loop): penalty per metre of difference between the
         // candidate's box top and the track's smoothed top, hard reject beyond track_max_top_diff, active once the
         // track has track_height_min_samples matched ticks; the smoothing is an EMA with this alpha.
@@ -2154,6 +2164,21 @@ private:
         } else {
             tr.non_yolo_in_fov_streak = 0;
         }
+        // out of the images nothing can clear a class any more: one that YOLO hardly ever recognised does not go there
+        // (no handover: the class itself is not believed, no identity swap)
+        if (!inside_fov && det_class_this_tick.empty() && poorlyRecognised(tr, tr.best_class)) {
+            tr.best_class.clear();
+            tr.class_votes.clear();
+            tr.pending_class.clear();
+            tr.pending_class_ticks = 0;
+            tr.yolo_base_mismatch_streak = 0;
+            tr.yolo_x_width = tr.yolo_y_width = 0.0;
+            tr.last_yolo_track_id = -1;
+            ++class_rec_cleared_;
+            RCLCPP_INFO(get_logger(), "track #%d: cleared class '%s' out of the images: recognised in %d of %d looks", id,
+                        cleared_class.c_str(), tr.look_hits[objectKind(cleared_class)], tr.looks);
+            return;
+        }
 
         // high-water mark: largest size ever seen on a tick WITH real YOLO evidence, never shrunk — plus the
         // YOLO 2D (ByteTrack) track id active at that moment (prev_track_id below is the value from BEFORE this
@@ -2615,6 +2640,9 @@ private:
         if (class_anchor_carrier_)
             RCLCPP_INFO(get_logger(), "class anchors: %zu, erased as the carrier left %zu, transfers blocked by a live carrier %zu (total)",
                         class_anchors_.size(), anchor_carrier_left_, anchor_carrier_blocked_);
+        if (class_rec_min_share_ > 0.0)
+            RCLCPP_INFO(get_logger(), "class recognition: memory of the place refused %zu times, class cleared on leaving the image %zu (total)",
+                        class_rec_refused_, class_rec_cleared_);
         if (extent_assoc_margin_ >= 0.0)
             RCLCPP_INFO(get_logger(), "extent assoc: %zu candidate pairs inside a moving track's extent (total)", extent_matches_);
         if (pose_at_stamp_)
@@ -3333,6 +3361,7 @@ private:
                     tr.stationary_ticks, tr.confirmed ? 1 : 0, jump,
                     tr.last_obs.x, tr.last_obs.y, tr.last_obs.z, tr.size.x, tr.size.y, tr.size.z);
             }
+            if (class_rec_min_share_ > 0.0) countLook(tr, stamp);
             {
                 // an active still-object anchor counts as this tick's class evidence (see track_class_anchor_ttl)
                 const std::string anchored = classAnchor(tr, eff_class, had_depth_class, stamp);
@@ -4837,6 +4866,69 @@ private:
     bool class_anchor_carrier_{false};
     size_t anchor_carrier_left_{0}, anchor_carrier_blocked_{0};
     int class_anchor_min_votes_{2};
+    double class_rec_min_share_{0.0};
+    int class_rec_min_looks_{10};
+    size_t class_rec_refused_{0}, class_rec_cleared_{0};
+
+    // see track_class_recognition_min_share
+    static std::string objectKind(const std::string& c) {
+        if (c == "bicycle" || c == "motorbike" || c == "motorcycle") return "bike";
+        if (c == "car" || c == "truck" || c == "bus") return "vehicle";
+        return c;
+    }
+    bool poorlyRecognised(const Track& tr, const std::string& cls) const {
+        if (class_rec_min_share_ <= 0.0 || tr.looks < class_rec_min_looks_) return false;
+        const auto h = tr.look_hits.find(objectKind(cls));
+        return (h == tr.look_hits.end() ? 0 : h->second) < class_rec_min_share_ * tr.looks;
+    }
+    // One look = a tick with at least one NEW YOLO image that has the centre of the track's box inside and the box at least 12 px
+    // wide; hit = a 2D box of that kind with IoU >= 0.3 with the projected box, cut at the image border. The box is
+    // seen from the camera pose of the image and moved back to its instant with the track's velocity.
+    void countLook(Track& tr, double now) {
+        if (tr.size.x <= 1e-3 || tr.size.y <= 1e-3 || tr.size.z <= 1e-3) return;
+        const Eigen::Matrix3d R = Eigen::Quaterniond(tr.orientation.w, tr.orientation.x, tr.orientation.y, tr.orientation.z)
+                                      .normalized().toRotationMatrix();
+        bool looked = false;
+        std::set<std::string> got;
+        for (const auto& cam : cams_) {
+            if (!cam.has_info || !cam.tf_ok || !cam.latest_2d || !cam.fresh_2d) continue;
+            const double age = now - stampSec(cam.latest_2d->header.stamp);
+            if (std::abs(age) > yolo2d_max_age_) continue;
+            Eigen::Vector3d c(tr.last_obs.x, tr.last_obs.y, tr.last_obs.z);
+            if (yolo2d_time_compensation_ && planarSpeed(tr.kf.vel()) >= dynamic_speed_thresh_) {   // below it the velocity is noise
+                c.x() -= tr.kf.vel().x() * age;
+                c.y() -= tr.kf.vel().y() * age;
+            }
+            const Eigen::Isometry3d& T = yolo2d_time_compensation_ ? cam.T_cam_global_2d : cam.T_cam_global;
+            double x0 = 1e18, x1 = -1e18, y0 = 1e18, y1 = -1e18, uc = -1.0, vc = -1.0;
+            bool behind = false;
+            for (int k = 0; k < 9 && !behind; ++k) {   // 8 corners, then the centre
+                const Eigen::Vector3d h = k == 8 ? Eigen::Vector3d(0, 0, 0)
+                    : Eigen::Vector3d((k & 1 ? .5 : -.5) * tr.size.x, (k & 2 ? .5 : -.5) * tr.size.y, (k & 4 ? .5 : -.5) * tr.size.z);
+                const Eigen::Vector3d p = T * (c + R * h);
+                if (p.z() < 0.3) { behind = true; break; }
+                const double u = cam.fx * p.x() / p.z() + cam.cx, v = cam.fy * p.y() / p.z() + cam.cy;
+                if (k == 8) { uc = u; vc = v; }
+                else { x0 = std::min(x0, u); x1 = std::max(x1, u); y0 = std::min(y0, v); y1 = std::max(y1, v); }
+            }
+            if (behind || uc < 0.0 || uc >= cam.width || vc < 0.0 || vc >= cam.height) continue;
+            x0 = std::max(x0, 0.0); y0 = std::max(y0, 0.0);
+            x1 = std::min(x1, static_cast<double>(cam.width)); y1 = std::min(y1, static_cast<double>(cam.height));
+            if (x1 - x0 < 12.0) continue;
+            looked = true;
+            for (const auto& d : cam.latest_2d->detections) {
+                if (d.results.empty()) continue;
+                const double bx0 = d.bbox.center.position.x - d.bbox.size_x * 0.5, bx1 = bx0 + d.bbox.size_x;
+                const double by0 = d.bbox.center.position.y - d.bbox.size_y * 0.5, by1 = by0 + d.bbox.size_y;
+                const double in = std::max(0.0, std::min(x1, bx1) - std::max(x0, bx0)) * std::max(0.0, std::min(y1, by1) - std::max(y0, by0));
+                const double un = (x1 - x0) * (y1 - y0) + d.bbox.size_x * d.bbox.size_y - in;
+                if (un > 1e-6 && in / un >= 0.3) got.insert(objectKind(d.results[0].hypothesis.class_id));
+            }
+        }
+        if (!looked) return;
+        ++tr.looks;
+        for (const auto& k : got) ++tr.look_hits[k];
+    }
 
     // See track_class_anchor_ttl. Returns the class an active anchor at this spot supports ("" if none).
     std::string classAnchor(Track& tr, const std::string& cls, bool strong, double now) {
@@ -4868,6 +4960,11 @@ private:
             return std::string();
         }
         if (!best || best->votes < class_anchor_min_votes_ || now - best->last > class_anchor_ttl_) return std::string();
+        if (poorlyRecognised(tr, best->cls)) {   // see track_class_recognition_min_share
+            ++class_rec_refused_;
+            if (cls.empty() && best->carrier == tr.id) class_anchors_.erase(class_anchors_.begin() + (best - class_anchors_.data()));
+            return std::string();
+        }
         // the remembered class obeys the same physical minimum height as the camera and LiDAR-only paths
         // (track_class_min_height_*): a 0.5 m object beside a parked van must not inherit "truck" from the spot
         if (const auto mh = class_min_height_.find(best->cls); mh != class_min_height_.end() && tr.size.z < mh->second)
