@@ -1039,6 +1039,11 @@ public:
         // EMPTY: the sensor saw past it. When at least this share of its points was seen empty on as many ticks in a row as the track needs to be
         // called dynamic, neither check holds it back. Needs /sins/lidar/above_ground and /sins/lidar/range_image.
         free_share_ = declare_parameter<double>("track_free_before_share", 0.0);
+        // track_free_before_scans (default false; 30/12): HOW "seen empty" is measured. false: one scan, one body length back, a point hidden from it counts as
+        // not empty. true: the scans 1, 2 and 3 s earlier; in each only the points it could tell (seen past, or a return where the point is) are counted, and it
+        // answers if it tells at least 30% of them (4 at least); the best answer is taken: the place was empty at SOME time. Judged on raw scans, boxes on
+        // things that stand still were "empty" for the first measure and "occupied" for this one.
+        free_scans_ = declare_parameter<bool>("track_free_before_scans", false);
         // false = off (24/12): the sensor, floor and camera poses of a tick are the robot's pose AT THE SCAN'S STAMP, not the latest one received. The
         // latest one is already the next scan's when the tick runs late, so the result depended on the machine's timing. No waiting: when the pose
         // at the stamp is not there, the latest one is used and counted in the log.
@@ -4293,6 +4298,41 @@ private:
                         free_asked_, free_unknown_, free_lifted_, free_lifted_size_, free_ms_ / free_asked_, free_ms_max_);
         return share;
     }
+    bool poseRange(RangeScan& r) {
+        if (r.posed) return true;
+        try {
+            const auto tf = tf_buffer_.lookupTransform(r.img->header.frame_id, global_frame_, rclcpp::Time(r.img->header.stamp)).transform;
+            r.to_sensor = Eigen::Translation3d(tf.translation.x, tf.translation.y, tf.translation.z) *
+                          Eigen::Quaterniond(tf.rotation.w, tf.rotation.x, tf.rotation.y, tf.rotation.z);
+            return r.posed = true;
+        } catch (const tf2::TransformException&) { return false; }
+    }
+    // track_free_before_scans: see the parameter's own comment
+    double freeInScans(const Track& tr, double t, const sensor_msgs::msg::PointCloud2& now) {
+        jo_msgs::msg::Obstacle o;
+        const Eigen::Vector3d p = tr.kf.pos();
+        o.pose.position.x = p.x(); o.pose.position.y = p.y(); o.pose.position.z = p.z();
+        o.pose.orientation = tr.orientation; o.size = tr.size;
+        const auto u = pointsInBox(now, o, 0.05, 0.0);
+        if (u.size() < 5) return -1.0;
+        const size_t step = std::max<size_t>(1, u.size() / 200);
+        double share = -1.0;
+        for (const double back : {1.0, 2.0, 3.0}) {
+            RangeScan* r = nullptr;
+            double best = 0.2;   // [s]
+            for (auto& q : ranges_) if (std::abs(t - q.t - back) <= best) { best = std::abs(t - q.t - back); r = &q; }
+            if (!r || !poseRange(*r)) continue;
+            const auto* img = reinterpret_cast<const uint16_t*>(r->img->data.data());
+            size_t n = 0, empty = 0, taken = 0;
+            for (size_t i = 0; i < u.size(); i += step) {
+                const int v = sins::range_image::compare(img, r->to_sensor * u[i]);
+                ++n; empty += v > 0; taken += v == 0;
+            }
+            const size_t told = empty + taken;
+            if (told >= 4 && told >= 0.3 * n) share = std::max(share, static_cast<double>(empty) / told);
+        }
+        return share;
+    }
     double freeShare(const Track& tr, double speed, const std_msgs::msg::Header& header) {
         const double t = stampSec(header.stamp);
         {   // arrived in the meantime (no waiting)
@@ -4304,19 +4344,13 @@ private:
         }
         sensor_msgs::msg::PointCloud2::ConstSharedPtr now;
         for (const auto& c : above_) if (std::abs(t - stampSec(c->header.stamp)) < 1e-4) now = c;
+        if (free_scans_) return now ? freeInScans(tr, t, *now) : -1.0;
         const double lag = std::clamp(std::max(tr.size.x, tr.size.y) / std::max(speed, 1e-3), 0.5, 3.0);
         RangeScan* before = nullptr;
         double best = 0.15;   // [s]
         for (auto& r : ranges_) if (std::abs(t - r.t - lag) <= best) { best = std::abs(t - r.t - lag); before = &r; }
         if (!now || !before) return -1.0;
-        if (!before->posed) {
-            try {
-                const auto tf = tf_buffer_.lookupTransform(before->img->header.frame_id, global_frame_, rclcpp::Time(before->img->header.stamp)).transform;
-                before->to_sensor = Eigen::Translation3d(tf.translation.x, tf.translation.y, tf.translation.z) *
-                                    Eigen::Quaterniond(tf.rotation.w, tf.rotation.x, tf.rotation.y, tf.rotation.z);
-                before->posed = true;
-            } catch (const tf2::TransformException&) { return -1.0; }
-        }
+        if (!poseRange(*before)) return -1.0;
         jo_msgs::msg::Obstacle o;
         const Eigen::Vector3d p = tr.kf.pos();
         o.pose.position.x = p.x(); o.pose.position.y = p.y(); o.pose.position.z = p.z();
@@ -4591,6 +4625,7 @@ private:
     long occupied_dropped_{0}, occupied_ticks_{0}, occupied_no_cloud_{0};
     std::deque<sensor_msgs::msg::PointCloud2::ConstSharedPtr> above_;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_above_;
+    bool free_scans_ = false;   // track_free_before_scans
     double free_share_{0.0}, free_ms_{0.0}, free_ms_max_{0.0};
     long free_asked_{0}, free_unknown_{0}, free_lifted_{0}, free_lifted_size_{0};
     std::deque<RangeScan> ranges_;

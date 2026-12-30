@@ -34,4 +34,14 @@ inline bool sawPast(const uint16_t* img, const Eigen::Vector3d& p) {
     const uint16_t c = img[cell(p.x(), p.y(), p.z(), r)];
     return c != 0 && c * 0.01 > r + std::max(0.3, 0.02 * r);
 }
+
+// 1: the scan saw past this sensor-frame point (as sawPast); 0: a return where the point is; -1: hidden behind something nearer, or no return
+inline int compare(const uint16_t* img, const Eigen::Vector3d& p) {
+    const double r = p.norm();
+    if (r <= kMinRange) return -1;
+    const uint16_t c = img[cell(p.x(), p.y(), p.z(), r)];
+    if (c == 0) return -1;
+    const double d = c * 0.01 - r, tol = std::max(0.3, 0.02 * r);
+    return d > tol ? 1 : d < -tol ? -1 : 0;
+}
 }  // namespace sins::range_image
