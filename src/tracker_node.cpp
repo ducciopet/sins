@@ -1218,6 +1218,12 @@ public:
         // had the time to prove anything and dies after a few misses: as before (on dev, 228 of the 279 scans in which a walking person would
         // have been held wrongly were of unconfirmed tracks).
         coast_needs_motion_ = declare_parameter<bool>("track_coast_needs_motion", false);
+        // track_stay_if_occupied (default false; 30/12): two tracks compete for one object, one takes its box and the other, left without, was matched
+        // to a different object metres away. The object is still there, so its track has no reason to leave. True: a confirmed track that is not published
+        // dynamic is not matched to a box that does not touch its last one (centres farther apart than half the two longest sides together, and than 0.5 m)
+        // while another box of this scan stands on its place (centre within half its longest side, at least 0.3 m, of its last observation). It counts a miss.
+        // The two distances are those with which the hops were counted (jo_sim eval/scripts/analysis/fragments/hop_hop.py), not tuned.
+        stay_if_occupied_ = declare_parameter<bool>("track_stay_if_occupied", false);
         class_rec_min_looks_ = declare_parameter<int>("track_class_recognition_min_looks", 10);
         // Height term of the association (see the candidate loop): penalty per metre of difference between the
         // candidate's box top and the track's smoothed top, hard reject beyond track_max_top_diff, active once the
@@ -2655,6 +2661,8 @@ private:
                         class_rec_refused_, class_rec_cleared_);
         if (coast_needs_motion_)
             RCLCPP_INFO(get_logger(), "coast without proven motion: %zu misses held in place (total)", coast_held_);
+        if (stay_if_occupied_)
+            RCLCPP_INFO(get_logger(), "stay if occupied: %zu candidate pairs refused, the track's place still has its box (total)", stay_refused_);
         if (extent_assoc_margin_ >= 0.0)
             RCLCPP_INFO(get_logger(), "extent assoc: %zu candidate pairs inside a moving track's extent (total)", extent_matches_);
         if (pose_at_stamp_)
@@ -2736,6 +2744,22 @@ private:
         std::map<std::pair<size_t, size_t>, const char*> reject_reason;
         auto noteReject = [&](size_t ti, size_t di, const char* why) {
             if (debug_lifecycle_) reject_reason[{ti, di}] = why;
+        };
+        // track_stay_if_occupied: tracks whose place is still taken by a box, and the pairs that would leave it
+        std::vector<char> occupied(nt, 0);
+        if (stay_if_occupied_)
+            for (size_t ti = 0; ti < nt; ++ti) {
+                const Track& o = tracks_.at(track_ids[ti]);
+                if (!o.confirmed || o.pub_dynamic) continue;
+                const double r = std::max(0.3, 0.5 * std::max(o.size.x, o.size.y));
+                for (const auto& d : msg->detections)
+                    if (std::hypot(d.bbox.center.position.x - o.last_obs.x, d.bbox.center.position.y - o.last_obs.y) < r) { occupied[ti] = 1; break; }
+            }
+        auto leavesOccupied = [&](size_t ti, const vision_msgs::msg::Detection3D& d) {
+            if (!occupied[ti]) return false;
+            const Track& o = tracks_.at(track_ids[ti]);
+            const double reach = 0.5 * (std::max(o.size.x, o.size.y) + std::max(d.bbox.size.x, d.bbox.size.y));
+            return std::hypot(d.bbox.center.position.x - o.last_obs.x, d.bbox.center.position.y - o.last_obs.y) >= std::max(0.5, reach);
         };
         tickMark(1);
         std::vector<Cand> candidates;
@@ -2935,6 +2959,7 @@ private:
                                 tr.id, c.x, c.y, d.bbox.size.x, d.bbox.size.y, det_class.c_str(), score, predDist, prevDist,
                                 sizeDiff, predIou, prevIou, class_score, velErr, topDiff, tr.confirmed);
                 if (score < min_match_score_) { noteReject(ti, di, "score"); continue; }
+                if (leavesOccupied(ti, d)) { ++stay_refused_; noteReject(ti, di, "place_occupied"); continue; }
                 candidates.push_back({di, ti, score});
             }
         }
@@ -3101,6 +3126,7 @@ private:
                                                  std::hypot(o.last_obs.x - c.x, o.last_obs.y - c.y));
                     if (dist > r) continue;
                     if (relSizeDiff(o.size, d.bbox.size, min_size_diff_floor_) >= outside_fov_max_size_diff_) continue;
+                    if (leavesOccupied(ti, d)) { ++stay_refused_; continue; }
                     rc.push_back({dist, ti, di});
                 }
             }
@@ -4889,6 +4915,8 @@ private:
     double class_rec_min_share_{0.0};
     bool coast_needs_motion_{false};
     size_t coast_held_{0};
+    bool stay_if_occupied_{false};
+    size_t stay_refused_{0};
     int class_rec_min_looks_{10};
     size_t class_rec_refused_{0}, class_rec_cleared_{0};
 
