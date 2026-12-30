@@ -519,6 +519,8 @@ struct Track {
     // birth position and whether the observed centre has ever left it (track_motion_min_net_footprints)
     double birth_x = 0.0, birth_y = 0.0;
     bool left_birth = false;
+    bool net_motion = false;            // at the last match the centre had left the birth spot and its net path agreed with the KF speed
+    Eigen::VectorXd state_before;       // KF state before this tick's prediction (track_coast_needs_motion)
     std::deque<std::array<double, 3>> cons_hist;   // (stamp, x, y) of the observed centre, track_motion_consistency_window
     int unmatched_streak = 0;
     bool pub_dynamic = false;
@@ -1208,6 +1210,14 @@ public:
         // looks on, with fewer hits than this share: the place neither holds nor gives the class (its memory there is void), and an object
         // leaving the image without evidence loses it. Fewer looks: as before.
         class_rec_min_share_ = declare_parameter<double>("track_class_recognition_min_share", 0.0);
+        // track_coast_needs_motion (default false; 30/12): a track not seen is carried on with its KF velocity. On a still object seen in pieces
+        // that velocity is the slide of the box centre, not a motion: a parked truck seen three times, then hidden behind another track (its misses
+        // do not count), was carried 10 m in 7 s and matched to foliage there. True: an unseen confirmed track is carried on only if its motion is proven,
+        // that is published dynamic at its last match, or moved away from its birth spot as far as its speed says (track_motion_min_net_* and
+        // track_motion_consistency_*); otherwise it is looked for where it was, with the uncertainty growing as before. An unconfirmed track has not
+        // had the time to prove anything and dies after a few misses: as before (on dev, 228 of the 279 scans in which a walking person would
+        // have been held wrongly were of unconfirmed tracks).
+        coast_needs_motion_ = declare_parameter<bool>("track_coast_needs_motion", false);
         class_rec_min_looks_ = declare_parameter<int>("track_class_recognition_min_looks", 10);
         // Height term of the association (see the candidate loop): penalty per metre of difference between the
         // candidate's box top and the track's smoothed top, hard reject beyond track_max_top_diff, active once the
@@ -2643,6 +2653,8 @@ private:
         if (class_rec_min_share_ > 0.0)
             RCLCPP_INFO(get_logger(), "class recognition: memory of the place refused %zu times, class cleared on leaving the image %zu (total)",
                         class_rec_refused_, class_rec_cleared_);
+        if (coast_needs_motion_)
+            RCLCPP_INFO(get_logger(), "coast without proven motion: %zu misses held in place (total)", coast_held_);
         if (extent_assoc_margin_ >= 0.0)
             RCLCPP_INFO(get_logger(), "extent assoc: %zu candidate pairs inside a moving track's extent (total)", extent_matches_);
         if (pose_at_stamp_)
@@ -2702,6 +2714,7 @@ private:
         std::vector<int> track_ids;
         std::vector<Eigen::Vector3d> predicted_pos;
         for (auto& [id, tr] : tracks_) {
+            if (coast_needs_motion_) tr.state_before = tr.kf.x_;
             tr.kf.predict(dt, q_pos_, q_vel_, q_acc_);
             track_ids.push_back(id);
             predicted_pos.push_back(tr.kf.pos());
@@ -3231,6 +3244,10 @@ private:
                 }
                 tr.matched_prev = tr.matched_last_tick; tr.matched_last_tick = false;
                 ++tr.unmatched_streak;
+                if (coast_needs_motion_ && tr.confirmed && !tr.pub_dynamic && !tr.net_motion && tr.state_before.size() == tr.kf.x_.size()) {
+                    tr.kf.x_ = tr.state_before;
+                    ++coast_held_;
+                }
                 continue;
             }
             det_used[static_cast<size_t>(di)] = 1;
@@ -3295,6 +3312,7 @@ private:
                     tr.speed_hist.clear();
                     tr.cons_hist.clear();
                     tr.left_birth = false;
+                    tr.net_motion = false;
                     tr.kf.x_.segment<3>(3).setZero();
                     tr.pub_dynamic = false;
                     ++inherit_revoked_;
@@ -3445,6 +3463,7 @@ private:
                 const bool cons = el >= 0.5 * motion_cons_window_ && net >= motion_cons_ratio_ * speed * el;
                 left_ok = left_ok && (cons || (point_shift_lifts_cons_ && point_shift_evidence));
             }
+            tr.net_motion = left_ok;
             tr.dbg_left_ok = motion_min_net_fp_ <= 0.0 || tr.left_birth;
             tr.dbg_cons_ok = left_ok || !tr.dbg_left_ok;
             const bool motion_evidence = left_ok &&
@@ -3722,6 +3741,7 @@ private:
                     tr.dynamic_hist = src->dynamic_hist;
                     tr.speed_hist = src->speed_hist;
                     tr.left_birth = src->left_birth;
+                    tr.net_motion = src->net_motion;
                     tr.cons_hist = src->cons_hist;
                     tr.kf.x_.segment<3>(3) = src->kf.vel();
                     tr.kf.x_.segment<3>(6).setZero();
@@ -4867,6 +4887,8 @@ private:
     size_t anchor_carrier_left_{0}, anchor_carrier_blocked_{0};
     int class_anchor_min_votes_{2};
     double class_rec_min_share_{0.0};
+    bool coast_needs_motion_{false};
+    size_t coast_held_{0};
     int class_rec_min_looks_{10};
     size_t class_rec_refused_{0}, class_rec_cleared_{0};
 
