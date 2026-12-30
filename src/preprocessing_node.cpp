@@ -174,6 +174,7 @@
 #include <sensor_msgs/msg/time_reference.hpp>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
 #include <std_msgs/msg/header.hpp>
+#include <std_msgs/msg/float64.hpp>
 #include <vision_msgs/msg/detection2_d_array.hpp>
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <fstream>
@@ -510,6 +511,12 @@ public:
         // can no longer come (a newer one is already here) does not block either. The waiting queue is capped at 2
         // frames instead of 4 (a frame normally waits ~16 ms; 2 frames = 200 ms at 10 Hz). Default false = paper-v2.
         yolo_leaf_sync_own_mask_ = this->declare_parameter("yolo_leaf_sync_own_mask", false);
+        // yolo_leaf_sync_image_offset (default false; 30/12): the depth frame carries stamp + depth_time_offset, the detections and masks their own
+        // stamp: with an offset (camera_time_offset_auto sets it while running) the two of ONE shot looked that much apart, and beyond half a period
+        // a frame was cut with the masks of the NEXT image (CODa 18_w1: offset -65 ms, 35 ms from the wrong image, on every frame).
+        // True: detections and masks are compared at stamp + image_time_offset, their real instant, as the scan leaf already does; the offset in use is
+        // published on /sins/<camera>/image_time_offset [s] for the tracker (yolo2d_image_offset).
+        yolo_leaf_sync_image_offset_ = this->declare_parameter("yolo_leaf_sync_image_offset", false);
         // true: the YOLO instance masks are received RELIABLY (keep last 3) instead of best effort. A mask is a 3.7 MB
         // image at up to 30 Hz: best effort drops the whole image when one fragment is lost, and under load the masks
         // stopped arriving for seconds while the detections kept coming (the leaves of those frames are then lost).
@@ -854,6 +861,7 @@ private:
         std::deque<PendingScan> pending_scans;
         std::string leaf_frame_id; bool leaf_is_native = true, leaf_frame_known = false;
         double image_time_offset = 0.0;
+        rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr pub_image_offset;   // yolo_leaf_sync_image_offset
         // yolo_scan_leaf_offset_auto: recent scans to evaluate, per-candidate decayed (kept, total) and evaluation count
         std::deque<std::pair<double, std::shared_ptr<const pcl::PointCloud<pcl::PointXYZ>>>> off_scans;
         std::array<double, 41> off_kept{}, off_total{}, off_sq{};
@@ -1016,6 +1024,7 @@ private:
         if (std::abs(cam.depth_time_offset + tau) > 0.5) { e.clear(); return; }
         cam.depth_time_offset += tau;
         cam.image_time_offset += tau;
+        publishImageOffset(cam);
         RCLCPP_INFO(get_logger(), "[%s] time offset measured %+.0f ms +- %.0f on %zu frames: depth_time_offset now %+.0f ms, image_time_offset %+.0f ms",
                     cam.name.c_str(), 1e3 * tau, 1e3 * se, e.used(), 1e3 * cam.depth_time_offset, 1e3 * cam.image_time_offset);
         e.clear();
@@ -1162,6 +1171,13 @@ private:
     bool camera_pose_at_stamp_{false}, yolo_leaf_sync_{false}, yolo_leaf_aligned_path_{false}, depth_trigger_early_{false};
     double yolo_leaf_sync_tol_{0.07};
     bool yolo_leaf_sync_own_mask_{false};
+    bool yolo_leaf_sync_image_offset_{false};
+    // real instant of an image (detections, masks) for the comparison with a depth frame: see yolo_leaf_sync_image_offset
+    double imageTime(const CameraStream& cam, const builtin_interfaces::msg::Time& t) const { return stampSec(t) + (yolo_leaf_sync_image_offset_ ? cam.image_time_offset : 0.0); }
+    void publishImageOffset(const CameraStream& cam) {
+        if (!cam.pub_image_offset) return;
+        std_msgs::msg::Float64 m; m.data = cam.image_time_offset; cam.pub_image_offset->publish(m);
+    }
     bool yolo_mask_reliable_{false};
     bool depth_cloud_reliable_{false};
     double depth_frame_before_scan_{0.0}, depth_frame_grace_sec_{0.015};
@@ -1307,6 +1323,10 @@ private:
                 });
             cam->pub_semantic_leaves = this->create_publisher<sensor_msgs::msg::PointCloud2>(
                 "/sins/" + name + "/semantic_leaves", qos);
+            if (yolo_leaf_sync_image_offset_) {
+                cam->pub_image_offset = this->create_publisher<std_msgs::msg::Float64>("/sins/" + name + "/image_time_offset", rclcpp::QoS(1).transient_local().reliable());
+                publishImageOffset(*cam);
+            }
         }
         if (!cam->yolo_mask_topic.empty()) {
             cam->sub_yolo_mask = this->create_subscription<sensor_msgs::msg::Image>(
@@ -2186,12 +2206,12 @@ private:
         // the detection whose frame stamp is closest to this depth frame's stamp (the newest one may still be in flight)
         vision_msgs::msg::Detection2DArray::ConstSharedPtr det;
         for (const auto& d : cam.yolo_ring)
-            if (!det || std::abs(rclcpp::Time(d->header.stamp).seconds() - rclcpp::Time(stamp).seconds()) <
-                            std::abs(rclcpp::Time(det->header.stamp).seconds() - rclcpp::Time(stamp).seconds()))
+            if (!det || std::abs(imageTime(cam, d->header.stamp) - rclcpp::Time(stamp).seconds()) <
+                            std::abs(imageTime(cam, det->header.stamp) - rclcpp::Time(stamp).seconds()))
                 det = d;
         const Eigen::Matrix4d T_proj = is_native ? cam.T_color_depth : Eigen::Matrix4d(Eigen::Matrix4d::Identity());
         const bool ready = det && !det->detections.empty() && (cam.has_depth_color_matrix || !is_native) && cam.has_aligned_depth_camera_info &&
-                           std::abs(rclcpp::Time(det->header.stamp).seconds() - rclcpp::Time(stamp).seconds()) <
+                           std::abs(imageTime(cam, det->header.stamp) - rclcpp::Time(stamp).seconds()) <
                                (yolo_leaf_sync_ ? yolo_leaf_sync_tol_ : yolo_leaf_max_age_);
 
         // "mask" method (see yolo_leaf_method_'s own comment): pixel-EXACT object membership from a YOLO
@@ -2778,8 +2798,8 @@ private:
             auto& f = cam.pending_leaf_frames.front();
             const double t = stampSec(f.stamp);
             double newest_det = -1e18, newest_mask = -1e18;
-            for (const auto& d : cam.yolo_ring) newest_det = std::max(newest_det, stampSec(d->header.stamp));
-            for (const auto& m : cam.yolo_mask_ring) newest_mask = std::max(newest_mask, stampSec(m->header.stamp));
+            for (const auto& d : cam.yolo_ring) newest_det = std::max(newest_det, imageTime(cam, d->header.stamp));
+            for (const auto& m : cam.yolo_mask_ring) newest_mask = std::max(newest_mask, imageTime(cam, m->header.stamp));
             // decidable: a detection at/after the frame arrived, or the newest one is within half a YOLO period
             // before it (the next detection, at least one period later, cannot be nearer)
             const double half_period = 0.5 * minPeriod(cam.yolo_ring);
@@ -2789,11 +2809,11 @@ private:
                 // the mask of the detection this frame will use (nearest in stamp), or a newer mask (that one was lost)
                 double chosen = -1e18, gap = 1e18;
                 for (const auto& d : cam.yolo_ring) {
-                    const double g = std::abs(stampSec(d->header.stamp) - t);
-                    if (g < gap) { gap = g; chosen = stampSec(d->header.stamp); }
+                    const double g = std::abs(imageTime(cam, d->header.stamp) - t);
+                    if (g < gap) { gap = g; chosen = imageTime(cam, d->header.stamp); }
                 }
                 bool have = false;
-                for (const auto& m : cam.yolo_mask_ring) if (std::abs(stampSec(m->header.stamp) - chosen) < 1e-3) have = true;
+                for (const auto& m : cam.yolo_mask_ring) if (std::abs(imageTime(cam, m->header.stamp) - chosen) < 1e-3) have = true;
                 mask_ok = have || newest_mask > chosen + 1e-3;
             }
             const bool yolo_dead = newest_det < t - 1.0 && stampSec(cam.pending_leaf_frames.back().stamp) - t >= 0.0;
@@ -2803,7 +2823,7 @@ private:
                     "[%s] leaf sync: frame forced out of a full queue (%zu waiting): det_ok %d mask_ok %d, frame - newest det %.0f ms, newest det - newest mask %.0f ms",
                     cam.name.c_str(), cam.pending_leaf_frames.size(), det_ok, mask_ok, (t - newest_det) * 1000.0, (newest_det - newest_mask) * 1000.0);
             double best = 1e18;
-            for (const auto& d : cam.yolo_ring) best = std::min(best, std::abs(stampSec(d->header.stamp) - t));
+            for (const auto& d : cam.yolo_ring) best = std::min(best, std::abs(imageTime(cam, d->header.stamp) - t));
             if (best < 1.0) {
                 cam.leaf_dt_ms.push_back(best * 1000.0);
                 if (cam.leaf_dt_ms.size() >= 100) {

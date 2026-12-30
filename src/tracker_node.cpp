@@ -265,6 +265,7 @@
 #include <vision_msgs/msg/detection2_d_array.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <jo_msgs/msg/obstacle_array.hpp>
+#include <std_msgs/msg/float64.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
@@ -655,6 +656,8 @@ struct CamFov {
     // yolo_ring but simpler: this is a fallback path only, not the primary (depth-corroborated) one.
     rclcpp::Subscription<vision_msgs::msg::Detection2DArray>::SharedPtr sub_2d;
     vision_msgs::msg::Detection2DArray::ConstSharedPtr latest_2d;
+    double image_offset = 0.0;   // yolo2d_image_offset: real instant of the images - their stamp [s], as measured by the preprocessing
+    rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr sub_image_offset;
 };
 
 class TrackerNode : public rclcpp::Node {
@@ -1419,6 +1422,9 @@ public:
         // history) and moved back to that instant with the velocity of the nearest confirmed track, so the IoU compares
         // the same instant. false: current pose and position (previous behaviour).
         yolo2d_time_compensation_ = declare_parameter<bool>("yolo2d_time_compensation", false);
+        // yolo2d_image_offset (default false; 30/12): the 2D detections are taken at stamp + the camera's time offset in use in the preprocessing
+        // (/sins/<camera>/image_time_offset, needs its yolo_leaf_sync_image_offset), not at a stamp known to be wrong.
+        yolo2d_image_offset_ = declare_parameter<bool>("yolo2d_image_offset", false);
         yolo2d_min_iou_ = declare_parameter<double>("yolo2d_min_iou", 0.2);  // min IoU between the box's PROJECTED footprint and a YOLO box — see pixelCandidates()'s own comment
 
         cams_.reserve(camera_names_.size());  // each camera's subscription callback captures &cams_.back() below —
@@ -1448,9 +1454,17 @@ public:
                 });
             std::string topic2d = yolo2d_topic_template_;
             if (const auto p = topic2d.find("{camera}"); p != std::string::npos) topic2d.replace(p, 8, name);
+            if (yolo2d_image_offset_)
+                cam_ptr->sub_image_offset = create_subscription<std_msgs::msg::Float64>("/sins/" + name + "/image_time_offset", rclcpp::QoS(1).transient_local().reliable(),
+                    [cam_ptr](const std_msgs::msg::Float64::ConstSharedPtr& msg) { cam_ptr->image_offset = msg->data; });
             cam_ptr->sub_2d = create_subscription<vision_msgs::msg::Detection2DArray>(
                 topic2d, rclcpp::QoS(10),
-                [cam_ptr](const vision_msgs::msg::Detection2DArray::ConstSharedPtr& msg) { cam_ptr->latest_2d = msg; });
+                [cam_ptr](const vision_msgs::msg::Detection2DArray::ConstSharedPtr& msg) {
+                    if (cam_ptr->image_offset == 0.0) { cam_ptr->latest_2d = msg; return; }
+                    auto m = std::make_shared<vision_msgs::msg::Detection2DArray>(*msg);   // yolo2d_image_offset: stamped at its real instant
+                    m->header.stamp = rclcpp::Time(msg->header.stamp) + rclcpp::Duration::from_nanoseconds(std::llround(cam_ptr->image_offset * 1e9));
+                    cam_ptr->latest_2d = m;
+                });
         }
 
         pub_tracks_ = create_publisher<vision_msgs::msg::Detection3DArray>("/sins/tracker/tracks", rclcpp::QoS(10));
@@ -4617,6 +4631,7 @@ private:
     std::string floor_frame_{"base_footprint"};
     double person_min_height_{1.7}, person_ray_offset_{0.07};
     double floor_z_{0.0};
+    bool yolo2d_image_offset_ = false;    // yolo2d_image_offset
     bool pose_at_stamp_ = false;          // track_pose_at_scan_stamp
     long pose_asked_ = 0, pose_missing_ = 0;
     bool floor_ok_{false};
