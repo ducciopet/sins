@@ -490,6 +490,13 @@ public:
                         coco_class_names_.size(), class_names_path.c_str());
         }
         depth_trigger_max_wait_sec_ = this->declare_parameter("depth_trigger_max_wait_sec", 0.15);
+        // depth_wait_while_arriving: a scan is given up only when the camera has been SILENT for depth_silence_sec, not when
+        //   its newest frame is older than the scan by its stamp. A camera whose frames are right but delivered late (ForeLab:
+        //   221 ms after their stamp, the scan 1.5 ms) is always "older" when a scan comes in: once the queue emptied, every
+        //   new scan was given up on arrival and the camera stayed lost (371 s of forelab_moving). Up to 10 scans wait
+        //   instead of 4, and a frame farther than depth_trigger_max_wait_sec from the scan is not paired. false = as before
+        depth_wait_while_arriving_ = this->declare_parameter("depth_wait_while_arriving", false);
+        depth_silence_sec_ = this->declare_parameter("depth_silence_sec", 0.5);
         // Time coherence of the camera products (all default off = previous behaviour):
         // camera_pose_at_stamp: a depth frame goes into global_frame with the robot pose AT ITS OWN STAMP (interpolated
         //   between the LiDAR-synced odometry poses, extrapolated by at most one interval), not with the latest scan's
@@ -721,6 +728,7 @@ private:
         rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr sub_depth_image;   // depth_from_image
         int depth_image_stride{1};
         std::deque<sensor_msgs::msg::Image::ConstSharedPtr> held_depth;   // images that came before the camera_info
+        std::chrono::steady_clock::time_point native_last_arrival{};   // depth_wait_while_arriving
         size_t native_arrived{0};   // native clouds received so far (diagnostic)
         double last_processed_native_stamp{-1e9};
 
@@ -1103,6 +1111,8 @@ private:
     double yolo_leaf_valley_fraction_{0.15};
     int yolo_leaf_min_points_{10};
     double depth_trigger_max_wait_sec_{0.15};
+    bool depth_wait_while_arriving_{false};
+    double depth_silence_sec_{0.5};
     double depth_processed_voxel_occupied_thresh_{5.0};
     double wall_removal_margin_{0.10};
     bool wall_removal_enabled_{true};
@@ -1945,6 +1955,7 @@ private:
         }
         cam.native_ring.push_back(msg);
         ++cam.native_arrived;
+        cam.native_last_arrival = std::chrono::steady_clock::now();
         while (cam.native_ring.size() > (depth_pair_by_stamp_ || depth_frame_before_scan_ > 0.0 ? 12u : 6u)) cam.native_ring.pop_front();
         resolveNativeTargets(cam);
     }
@@ -1971,7 +1982,7 @@ private:
             if (cam->aligned_depth_cloud_topic.empty()) continue;
             if (!cam->native_targets.empty() && t < cam->native_targets.back() - 1.0) { cam->native_targets.clear(); cam->native_target_since.clear(); }
             cam->native_targets.push_back(t);
-            while (cam->native_targets.size() > 4) cam->native_targets.pop_front();
+            while (cam->native_targets.size() > (depth_wait_while_arriving_ ? 10u : 4u)) cam->native_targets.pop_front();
             cam->native_target_since.push_back(std::chrono::steady_clock::now());
             while (cam->native_target_since.size() > cam->native_targets.size()) cam->native_target_since.pop_front();
             resolveNativeTargets(*cam);
@@ -2010,6 +2021,12 @@ private:
         }
     }
 
+    // no frame is coming for this scan (see depth_wait_while_arriving)
+    bool giveUpScan(const CameraStream& cam, double newest, double target) const {
+        if (!depth_wait_while_arriving_) return newest < target - depth_trigger_max_wait_sec_;
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - cam.native_last_arrival).count() > depth_silence_sec_;
+    }
+
     void resolveNativeTargets(CameraStream& cam) {
         if (depth_frame_before_scan_ > 0.0) { resolveBeforeScan(cam); return; }
         while (!cam.native_targets.empty() && !cam.native_ring.empty()) {
@@ -2028,13 +2045,14 @@ private:
                     if (depth_trigger_early_ && j >= 2 && target - s <= 0.5 * gap) break;
                 }
                 if (j == ring.size()) {   // not settled yet
-                    if (stampSec(ring.back()->header.stamp) < target - depth_trigger_max_wait_sec_) { cam.native_targets.pop_front(); continue; }
+                    if (giveUpScan(cam, stampSec(ring.back()->header.stamp), target)) { cam.native_targets.pop_front(); continue; }
                     break;
                 }
                 auto best = ring[j];
                 if (j > 0 && std::abs(stampSec(ring[j - 1]->header.stamp) - target) < std::abs(stampSec(best->header.stamp) - target)) best = ring[j - 1];
                 cam.native_targets.pop_front();
                 const double bs = stampSec(best->header.stamp);
+                if (depth_wait_while_arriving_ && std::abs(bs - target) > depth_trigger_max_wait_sec_) continue;
                 if (bs != cam.last_processed_native_stamp) {
                     cam.last_processed_native_stamp = bs;
                     onNativeDepthCloud(cam, best);
@@ -2054,11 +2072,12 @@ private:
                 }
                 cam.native_targets.pop_front();
                 const double bs = stampSec(best->header.stamp);
+                if (depth_wait_while_arriving_ && std::abs(bs - target) > depth_trigger_max_wait_sec_) continue;
                 if (bs != cam.last_processed_native_stamp) {
                     cam.last_processed_native_stamp = bs;
                     onNativeDepthCloud(cam, best);
                 }
-            } else if (newest < target - depth_trigger_max_wait_sec_) {
+            } else if (giveUpScan(cam, newest, target)) {
                 cam.native_targets.pop_front();  // no frame is coming for this scan
             } else {
                 break;
