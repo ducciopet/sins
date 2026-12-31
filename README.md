@@ -107,7 +107,7 @@ For a new robot, start from `env:=indoor` or `env:=outdoor` and set the sensor t
 ## Reproducing the paper
 
 - **Code.** Tag [`paper-v2`](https://github.com/ducciopet/sins/tree/paper-v2) (`220a266`). `main` has the same code plus this documentation.
-- **Profiles.** `cfg/paper_<dataset>`: byte-identical to the frozen ones, with md5s in [`cfg/README.md`](cfg/README.md).
+- **Profiles.** `cfg/paper_<dataset>`: byte-identical to the frozen ones, except `paper_forelab` (one parameter changed after the freeze); md5s and the change are in [`cfg/README.md`](cfg/README.md).
 - **YOLO.** `weights/yolo26s-seg.pt`, with ByteTrack.
 - **Evaluation.** Dataset converters, run scripts and metrics are in [`eval/`](eval/README.md).
 
