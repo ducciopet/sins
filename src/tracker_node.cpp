@@ -732,6 +732,12 @@ public:
         // like a class, after track_max_non_yolo_in_fov_frames ticks in the reliable FOV with no YOLO class.
         // 0 disables.
         motion_pd_min_dynamic_ticks_ = declare_parameter<int>("track_motion_pd_min_dynamic_ticks", 20);
+        // track_motion_pd_through_class (default false; 31/12): true = the published-dynamic ticks count also while
+        // the track HAS a class, and the PD they earned survives the loss of that class. false: a class resets both,
+        // so a person who walked for a minute in view, stopped and then lost the class out of a clean view is
+        // dropped as if they had never moved. While a class is there it alone decides the label, as before; once it
+        // is gone, the same revocation in the reliable FOV applies.
+        motion_pd_through_class_ = declare_parameter<bool>("track_motion_pd_through_class", false);
 
         // Historical continuity / "sticky dynamic" (v1: forceDynaFrames_/forceDynaCheckRange_, PATH 2) — once a
         // track has been dynamic for a good fraction of its recent history, re-confirm it immediately on
@@ -2129,7 +2135,7 @@ private:
     }
 
     // A track that may move even when still: semantic evidence of a dynamic class, or motion-earned PD.
-    bool potentiallyDynamic(const Track& tr) const { return isDynamicClass(tr.best_class) || tr.motion_pd; }
+    bool potentiallyDynamic(const Track& tr) const { return isDynamicClass(tr.best_class) || (tr.motion_pd && (tr.best_class.empty() || !motion_pd_through_class_)); }
 
     void decaySemanticEvidence(int id, Track& tr, const std::string& det_class_this_tick,
                                const vision_msgs::msg::BoundingBox3D::_size_type& det_size, int det_track_id,
@@ -4119,8 +4125,9 @@ private:
                     tr.dbg_speed_ok, tr.dbg_kf_conf, tr.dbg_vote, tr.dbg_vote_ratio, tr.dbg_disocc, size_ok,
                     tr.size.x, tr.size.y, tr.size.z, tr.hits);
             }
-            // motion-earned PD (see track_motion_pd_min_dynamic_ticks): counts only the unclassified history
-            if (!tr.best_class.empty()) {
+            // motion-earned PD (see track_motion_pd_min_dynamic_ticks): counts only the unclassified history, unless
+            // track_motion_pd_through_class
+            if (!tr.best_class.empty() && !motion_pd_through_class_) {
                 tr.motion_dynamic_ticks = 0;
                 tr.motion_pd = false;
             } else if (!coasting && dynamic && motion_pd_min_dynamic_ticks_ > 0 &&
@@ -4656,6 +4663,7 @@ private:
     size_t static_anchor_rejects_ = 0;
     size_t posture_waived_ = 0;   // height rejects waived as a posture change (logged with the association stats)
     int motion_pd_min_dynamic_ticks_{20};
+    bool motion_pd_through_class_{false};   // track_motion_pd_through_class
     int first_class_static_confirm_ticks_{5};
     double decay_fov_border_frac_{0.10};
     int max_non_yolo_fov_border_frames_{15};
