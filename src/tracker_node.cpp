@@ -331,6 +331,13 @@ public:
         P_ = A * P_ * A.transpose() + Q(q_pos, q_vel, q_acc);
     }
 
+    // constant velocity (track_kf_constant_velocity): zero acceleration known with certainty, so no observation can move it
+    void dropAcceleration() {
+        x_.segment<3>(6).setZero();
+        P_.middleRows<3>(6).setZero();
+        P_.middleCols<3>(6).setZero();
+    }
+
     void update(const Eigen::Vector3d& z, double r_pos) {
         Eigen::MatrixXd H = Eigen::MatrixXd::Zero(3, 9);
         H.block<3, 3>(0, 0) = Eigen::MatrixXd::Identity(3, 3);
@@ -448,6 +455,8 @@ struct Track {
     std::deque<std::pair<double, std::vector<Eigen::Vector3f>>> pts_hist;   // (stamp, subsampled points), last ~1 s
     std::deque<std::array<double, 3>> nat_hist;   // (stamp, x, y) of the observed centre, last track_natural_motion_window s
     double nat_first = -1.0;  // stamp of its first entry ever
+    std::deque<std::array<double, 2>> height_hist;   // (stamp, box height) of the last second seen (track_class_doubt_low_return)
+    double doubt_height = -1.0;   // > 0: came back under half of this height, the class does not count until it is back to half
     int natural = -1;         // naturalMotion(): 1 natural, 0 not, -1 cannot tell
     int free_ticks = 0;       // track_free_before_share: consecutive ticks on which the place was seen empty before the object came
     double dbg_free = -1.0;   // share of the points whose place was seen empty; -1 = not asked or cannot tell
@@ -1252,6 +1261,17 @@ public:
         // track_coast_no_acceleration (default false = as before; 1/1/2027): the last acceleration, taken from box centres that jitter, was applied at
         // every prediction of a track not seen, so its speed grew with no observation (up to 10 m/s in a room). True: it goes on at its last speed.
         coast_no_acc_ = declare_parameter<bool>("track_coast_no_acceleration", false);
+        // track_kf_constant_velocity (default false = constant acceleration, as before; 1/1/2027): the same filter without the acceleration state.
+        kf_cv_ = declare_parameter<bool>("track_kf_constant_velocity", false);
+        // track_return_not_where_stood (default false; 1/1/2027): a track not seen for a while was given any box near its prediction, also a thing that had
+        // stood there while the track itself was being seen elsewhere, and kept the class person on it. That box cannot be the object that comes back.
+        // track_class_doubt_low_return (default false): a track with a movable class that comes back under half its own height is not potentially dynamic
+        // by its class until the box is back to half or YOLO gives a class again.
+        // track_inherit_motion_class (default false; 1/1/2027): a new track that takes over the motion of an unmatched one (track_inherit_motion_dist) retires it,
+        // and the class was lost with it: a person became a thing without a class. True: the class passes with the motion.
+        inherit_class_ = declare_parameter<bool>("track_inherit_motion_class", false);
+        return_not_stood_ = declare_parameter<bool>("track_return_not_where_stood", false);
+        doubt_low_return_ = declare_parameter<bool>("track_class_doubt_low_return", false);
         // track_stay_if_occupied (default false; 30/12): two tracks compete for one object, one takes its box and the other, left without, was matched
         // to a different object metres away. The object is still there, so its track has no reason to leave. True: a confirmed track that is not published
         // dynamic is not matched to a box that does not touch its last one (centres farther apart than half the two longest sides together, and than 0.5 m)
@@ -2188,7 +2208,7 @@ private:
     }
 
     // A track that may move even when still: semantic evidence of a dynamic class, or motion-earned PD.
-    bool potentiallyDynamic(const Track& tr) const { return isDynamicClass(tr.best_class) || (tr.motion_pd && (tr.best_class.empty() || !motion_pd_through_class_)); }
+    bool potentiallyDynamic(const Track& tr) const { return (isDynamicClass(tr.best_class) && tr.doubt_height <= 0.0) || (tr.motion_pd && (tr.best_class.empty() || !motion_pd_through_class_)); }
 
     void decaySemanticEvidence(int id, Track& tr, const std::string& det_class_this_tick,
                                const vision_msgs::msg::BoundingBox3D::_size_type& det_size, int det_track_id,
@@ -2739,6 +2759,10 @@ private:
                         class_rec_refused_, class_rec_cleared_);
         if (coast_needs_motion_)
             RCLCPP_INFO(get_logger(), "coast without proven motion: %zu misses held in place (total)", coast_held_);
+        if (inherit_class_)
+            RCLCPP_INFO(get_logger(), "inherit motion: the class passed too %zu times (total)", inherit_class_count_);
+        if (return_not_stood_ || doubt_low_return_)
+            RCLCPP_INFO(get_logger(), "return: %zu candidate pairs refused, the box stood there while the track was elsewhere; %zu returns under half the height (total)", stood_refused_, low_returns_);
         if (stay_if_occupied_)
             RCLCPP_INFO(get_logger(), "stay if occupied: %zu candidate pairs refused, the track's place still has its box (total)", stay_refused_);
         if (extent_assoc_margin_ >= 0.0)
@@ -2802,7 +2826,8 @@ private:
         for (auto& [id, tr] : tracks_) {
             if (coast_needs_motion_) tr.state_before = tr.kf.x_;
             if (coast_no_acc_ && tr.unmatched_streak > 0) tr.kf.x_.segment<3>(6).setZero();
-            tr.kf.predict(dt, q_pos_, q_vel_, q_acc_);
+            if (kf_cv_) tr.kf.dropAcceleration();
+            tr.kf.predict(dt, q_pos_, q_vel_, kf_cv_ ? 0.0 : q_acc_);
             track_ids.push_back(id);
             predicted_pos.push_back(tr.kf.pos());
         }
@@ -2839,6 +2864,19 @@ private:
             const Track& o = tracks_.at(track_ids[ti]);
             const double reach = 0.5 * (std::max(o.size.x, o.size.y) + std::max(d.bbox.size.x, d.bbox.size.y));
             return std::hypot(d.bbox.center.position.x - o.last_obs.x, d.bbox.center.position.y - o.last_obs.y) >= std::max(0.5, reach);
+        };
+        // track_return_not_where_stood: per box, the scans in which the track was seen > 0.5 m from it, and in how many of them a box was already there
+        auto stoodWhileElsewhere = [&](const Track& o, const geometry_msgs::msg::Point& c) {
+            if (!return_not_stood_ || !o.confirmed || o.nat_hist.empty() || stamp - o.nat_hist.back()[0] <= kAbsentSec) return false;
+            int elsewhere = 0, stood = 0;
+            for (const auto& h : o.nat_hist) {
+                if (h[0] < o.nat_hist.back()[0] - 2.0 || std::hypot(h[1] - c.x, h[2] - c.y) <= 0.5) continue;
+                const auto it = std::lower_bound(boxes_past_.begin(), boxes_past_.end(), h[0] - 0.02, [](const auto& b, double t) { return b.first < t; });
+                if (it == boxes_past_.end() || it->first > h[0] + 0.02) continue;
+                ++elsewhere;
+                for (const auto& b : it->second) if (std::hypot(b.x() - c.x, b.y() - c.y) < 0.3) { ++stood; break; }
+            }
+            return elsewhere >= 5 && 2 * stood >= elsewhere;
         };
         tickMark(1);
         std::vector<Cand> candidates;
@@ -3039,6 +3077,7 @@ private:
                                 sizeDiff, predIou, prevIou, class_score, velErr, topDiff, tr.confirmed);
                 if (score < min_match_score_) { noteReject(ti, di, "score"); continue; }
                 if (leavesOccupied(ti, d)) { ++stay_refused_; noteReject(ti, di, "place_occupied"); continue; }
+                if (stoodWhileElsewhere(tr, c)) { ++stood_refused_; noteReject(ti, di, "stood_there"); continue; }
                 candidates.push_back({di, ti, score});
             }
         }
@@ -3206,6 +3245,7 @@ private:
                     if (dist > r) continue;
                     if (relSizeDiff(o.size, d.bbox.size, min_size_diff_floor_) >= outside_fov_max_size_diff_) continue;
                     if (leavesOccupied(ti, d)) { ++stay_refused_; continue; }
+                    if (stoodWhileElsewhere(tracks_.at(track_ids[ti]), d.bbox.center.position)) { ++stood_refused_; continue; }
                     rc.push_back({dist, ti, di});
                 }
             }
@@ -3222,6 +3262,14 @@ private:
             }
             reacquired_total_ += n;
             if (n) RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 10000, "reacquire: %zu out-of-FOV re-acquisitions so far", reacquired_total_);
+        }
+
+        if (return_not_stood_) {
+            std::vector<Eigen::Vector2d> now;
+            for (const auto& d : msg->detections) now.emplace_back(d.bbox.center.position.x, d.bbox.center.position.y);
+            if (!boxes_past_.empty() && boxes_past_.back().first >= stamp) boxes_past_.clear();   // time went back: a new recording
+            boxes_past_.emplace_back(stamp, std::move(now));
+            while (boxes_past_.front().first < stamp - 8.0) boxes_past_.pop_front();
         }
 
         std::vector<char> absorbed(nd, 0);
@@ -3406,6 +3454,20 @@ private:
             const geometry_msgs::msg::Point prev_obs = tr.last_obs;
             const bool was_unclassified = tr.best_class.empty();
             updateShape(tr, d.bbox, stamp);
+            if (doubt_low_return_) {
+                const double h = d.bbox.size.z;
+                if (tr.doubt_height <= 0.0 && stamp - tr.last_obs_stamp > kAbsentSec && isDynamicClass(tr.best_class) && !tr.height_hist.empty()) {
+                    std::vector<double> v;
+                    for (const auto& q : tr.height_hist) v.push_back(q[1]);
+                    std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+                    if (h < 0.5 * v[v.size() / 2]) { tr.doubt_height = v[v.size() / 2]; ++low_returns_; }
+                }
+                if (tr.doubt_height > 0.0 && h >= 0.5 * tr.doubt_height) tr.doubt_height = -1.0;
+                if (tr.doubt_height <= 0.0) {
+                    tr.height_hist.push_back({stamp, h});
+                    while (tr.height_hist.front()[0] < stamp - 1.0) tr.height_hist.pop_front();
+                }
+            }
             tr.last_obs = d.bbox.center.position;
             tr.last_obs_stamp = stamp;
             if (tr.inherit_stamp > 0.0 && stamp - tr.inherit_stamp >= inherit_probation_) {   // track_inherit_motion_probation
@@ -3459,6 +3521,7 @@ private:
             // below now (voteClass() itself tracks NET displacement across its own debounce window internally,
             // from the raw position passed in here).
             const double jump = std::hypot(tr.last_obs.x - prev_obs.x, tr.last_obs.y - prev_obs.y);
+            if (isDynamicClass(eff_class)) tr.doubt_height = -1.0;   // YOLO sees it again
             voteClass(tr, eff_class, tr.last_obs, had_depth_class);
             // First-classification diagnostic (see voteClass()'s own comment on the debounce this feeds into):
             // logs the exact moment a track accepts its very first class, with enough context to tell an ID
@@ -3528,7 +3591,7 @@ private:
             tr.prev_points = pit != points_by_det.end() ? pit->second : std::vector<Eigen::Vector3f>{};
             tr.prev_points_reduced = pts_reduced;
             if (dbg_csv_ || point_shift_min_frac_ > 0.0) pointSurfaceShift(tr, pit != points_by_det.end() ? &pit->second : nullptr, stamp);
-            if (dbg_csv_ || point_shift_long_natural_ || dynamic_natural_) naturalMotion(tr, d.bbox.center.position.x, d.bbox.center.position.y, speed, stamp);
+            if (dbg_csv_ || point_shift_long_natural_ || dynamic_natural_ || return_not_stood_) naturalMotion(tr, d.bbox.center.position.x, d.bbox.center.position.y, speed, stamp);
             const bool point_shift_evidence = point_shift_min_frac_ > 0.0 && tr.dbg_pm_frac >= point_shift_min_frac_;
             const bool point_shift_vetoed = point_shift_veto_ && point_shift_min_frac_ > 0.0 && tr.dbg_pm_frac >= 0.0 &&
                                             tr.dbg_pm_frac < point_shift_min_frac_ &&
@@ -3854,6 +3917,13 @@ private:
                     tr.kf.x_.segment<3>(6).setZero();
                     tr.hits = std::max(tr.hits, src->hits);
                     tr.pub_dynamic = true;
+                    if (inherit_class_ && tr.best_class.empty() && isDynamicClass(src->best_class)) {
+                        tr.best_class = src->best_class;
+                        tr.class_votes = src->class_votes;
+                        tr.height_hist = src->height_hist;
+                        tr.doubt_height = src->doubt_height;
+                        ++inherit_class_count_;
+                    }
                     if (inherit_probation_ > 0.0) { tr.inherit_stamp = stamp; tr.inherit_speed = planarSpeed(src->kf.vel()); }
                     ++inherit_count_;
                     if (debug_lifecycle_)
@@ -5030,8 +5100,14 @@ private:
     size_t anchor_carrier_left_{0}, anchor_carrier_blocked_{0};
     int class_anchor_min_votes_{2};
     double class_rec_min_share_{0.0};
-    bool coast_needs_motion_{false}, coast_no_acc_{false};
+    bool coast_needs_motion_{false}, coast_no_acc_{false}, kf_cv_{false};
     size_t coast_held_{0};
+    bool inherit_class_{false};
+    size_t inherit_class_count_{0};
+    bool return_not_stood_{false}, doubt_low_return_{false};
+    static constexpr double kAbsentSec = 0.25;
+    std::deque<std::pair<double, std::vector<Eigen::Vector2d>>> boxes_past_;   // centres of all boxes, last 8 s
+    size_t stood_refused_{0}, low_returns_{0};
     bool stay_if_occupied_{false};
     size_t stay_refused_{0};
     int class_rec_min_looks_{10};
