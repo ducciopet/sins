@@ -444,7 +444,11 @@ struct Track {
     bool dbg_left_ok = true, dbg_cons_ok = true, dbg_motion_ev = false;
     double dbg_pm_dist = -1.0, dbg_pm_dt = 0.0, dbg_pm_frac = -1.0;
     int dbg_pm_n = 0;
+    bool pm_long_moved = false;   // track_point_shift_long_sec: off its own surface of that long ago
     std::deque<std::pair<double, std::vector<Eigen::Vector3f>>> pts_hist;   // (stamp, subsampled points), last ~1 s
+    std::deque<std::array<double, 3>> nat_hist;   // (stamp, x, y) of the observed centre, last track_natural_motion_window s
+    double nat_first = -1.0;  // stamp of its first entry ever
+    int natural = -1;         // naturalMotion(): 1 natural, 0 not, -1 cannot tell
     int free_ticks = 0;       // track_free_before_share: consecutive ticks on which the place was seen empty before the object came
     double dbg_free = -1.0;   // share of the points whose place was seen empty; -1 = not asked or cannot tell
     int dynamic_ticks = 0;   // consecutive ticks with (horizontal) speed >= track_dynamic_speed_thresh — see dynamic_confirm_ticks_
@@ -801,6 +805,19 @@ public:
         // track_classified_corroboration_all keep the KF-confidence OR point-vote corroboration. Default false = as before.
         point_shift_veto_unclassified_only_ = declare_parameter<bool>("track_point_shift_veto_unclassified_only", false);  // [s] ignore a stale clusters cloud (same convention as yolo2d_max_age)
 
+        // track_point_shift_long_sec (default 0 = off; 1/1/2027): a second look before the veto. The nearest-point distance of a body that slides along
+        // itself is shorter than its displacement, so 0.5 s ago a person walking at 0.3-0.5 m/s still covers most of their own surface and is
+        // vetoed. > 0: the veto is lifted when the same share of points has left, by the same speed bar x elapsed time, the surface of at least
+        // this long ago; a still object is on its old surface at any distance in time. No points that old: the veto stays.
+        point_shift_long_sec_ = declare_parameter<double>("track_point_shift_long_sec", 0.0);
+        // Natural motion (1/1/2027): a dynamic object advances all along the window, a piece that jumps advances in one part of it only.
+        // See naturalMotion(). ..._long_natural: the lift above also needs a natural motion (cannot tell: the veto stays).
+        // track_dynamic_natural_unclassified: a track without a class whose motion is known not to be natural gives no dynamic evidence
+        // (cannot tell: as before). Both default false = as before.
+        natural_window_ = declare_parameter<double>("track_natural_motion_window", 2.0);
+        point_shift_long_natural_ = declare_parameter<bool>("track_point_shift_long_natural", false);
+        dynamic_natural_ = declare_parameter<bool>("track_dynamic_natural_unclassified", false);
+
         // Disocclusion-artifact detection — NOT from v1 (the user's own design, from a separate discussion, see
         // isDisocclusionArtifact()'s own comment): when a track moves away from a spot, whatever was BEHIND it
         // (occluded until then) becomes newly visible and can read as an apparent jump/velocity for something
@@ -1149,7 +1166,7 @@ public:
                 if (dbg_csv_) setvbuf(dbg_csv_, nullptr, _IOLBF, 0);
                 if (dbg_csv_) std::fprintf(dbg_csv_, "t,id,x,y,ox,oy,confirmed,matched,hits,missed,speed,dyn_ticks,confirm_ticks,"
                                                      "speed_ok,kf_conf,vote,disocc,size_ok,sticky,fov,cls,status,sx,sy,sz,"
-                                                     "vote_ratio,left_ok,cons_ok,large_travel,motion_ev,pm_dist,pm_dt,pm_frac,pm_n,free,free_ticks\n");
+                                                     "vote_ratio,left_ok,cons_ok,large_travel,motion_ev,pm_dist,pm_dt,pm_frac,pm_n,free,free_ticks,long_moved,natural\n");
             }
         }
         track_stationary_max_ticks_ = declare_parameter<int>("track_stationary_max_ticks", 50);
@@ -1232,6 +1249,9 @@ public:
         // had the time to prove anything and dies after a few misses: as before (on dev, 228 of the 279 scans in which a walking person would
         // have been held wrongly were of unconfirmed tracks).
         coast_needs_motion_ = declare_parameter<bool>("track_coast_needs_motion", false);
+        // track_coast_no_acceleration (default false = as before; 1/1/2027): the last acceleration, taken from box centres that jitter, was applied at
+        // every prediction of a track not seen, so its speed grew with no observation (up to 10 m/s in a room). True: it goes on at its last speed.
+        coast_no_acc_ = declare_parameter<bool>("track_coast_no_acceleration", false);
         // track_stay_if_occupied (default false; 30/12): two tracks compete for one object, one takes its box and the other, left without, was matched
         // to a different object metres away. The object is still there, so its track has no reason to leave. True: a confirmed track that is not published
         // dynamic is not matched to a box that does not touch its last one (centres farther apart than half the two longest sides together, and than 0.5 m)
@@ -1854,7 +1874,7 @@ private:
     // and the fraction of points farther than track_dynamic_speed_thresh x elapsed. A still object seen from another angle stays on its old
     // surface; a mover at v m/s leaves it by ~v * dt. Points subsampled to <= 150 per set.
     void pointSurfaceShift(Track& tr, const std::vector<Eigen::Vector3f>* pts, double stamp) const {
-        tr.dbg_pm_dist = -1.0; tr.dbg_pm_dt = 0.0; tr.dbg_pm_frac = -1.0; tr.dbg_pm_n = 0;
+        tr.dbg_pm_dist = -1.0; tr.dbg_pm_dt = 0.0; tr.dbg_pm_frac = -1.0; tr.dbg_pm_n = 0; tr.pm_long_moved = false;
         if (!pts || pts->empty()) return;
         std::vector<Eigen::Vector3f> sub;
         const size_t step = std::max<size_t>(1, pts->size() / 150);
@@ -1880,8 +1900,41 @@ private:
             const double moved = dynamic_speed_thresh_ * tr.dbg_pm_dt;
             tr.dbg_pm_frac = static_cast<double>(std::count_if(dmin.begin(), dmin.end(), [moved](double v) { return v > moved; })) / dmin.size();
         }
+        if (point_shift_long_sec_ > 0.0 && tr.dbg_pm_frac >= 0.0 && tr.dbg_pm_frac < point_shift_min_frac_)   // about to be vetoed: look further back
+            for (auto it = tr.pts_hist.rbegin(); it != tr.pts_hist.rend(); ++it) {
+                if (stamp - it->first < point_shift_long_sec_ || it->second.empty()) continue;
+                const double far2 = std::pow(dynamic_speed_thresh_ * (stamp - it->first), 2);
+                size_t off = 0;
+                for (const auto& cp : sub)
+                    off += std::none_of(it->second.begin(), it->second.end(), [&](const Eigen::Vector3f& rp) { return (cp - rp).squaredNorm() <= far2; });
+                tr.pm_long_moved = off >= point_shift_min_frac_ * sub.size();
+                break;
+            }
         tr.pts_hist.emplace_back(stamp, std::move(sub));
-        while (!tr.pts_hist.empty() && stamp - tr.pts_hist.front().first > 1.0) tr.pts_hist.pop_front();
+        while (!tr.pts_hist.empty() && stamp - tr.pts_hist.front().first > std::max(1.0, point_shift_long_sec_ + 0.5)) tr.pts_hist.pop_front();
+    }
+
+    // The window cut in 4 equal parts, mean observed centre of each. Natural: each of the 3 advances, along the line from the first mean to the
+    // last, is at least half of an equal share (a single jump advances in two at most), and the whole agrees with the claimed speed
+    // (track_motion_consistency_ratio's 0.5) and clears the dynamic bar. Less history than the window, or an empty part: cannot tell.
+    void naturalMotion(Track& tr, double x, double y, double speed, double stamp) const {
+        if (tr.nat_first < 0.0) tr.nat_first = stamp;
+        tr.nat_hist.push_back({stamp, x, y});
+        while (tr.nat_hist.front()[0] < stamp - natural_window_ - 1e-6) tr.nat_hist.pop_front();
+        tr.natural = -1;
+        if (stamp - tr.nat_first < natural_window_ - 0.15) return;   // 1-2 scans of slack
+        std::array<Eigen::Vector3d, 4> m; m.fill(Eigen::Vector3d::Zero());
+        std::array<int, 4> n{};
+        for (const auto& h : tr.nat_hist) {
+            const int k = 3 - std::min(3, static_cast<int>((stamp - h[0]) / (natural_window_ / 4.0)));
+            m[k] += Eigen::Vector3d(h[1], h[2], h[0] - stamp); ++n[k];
+        }
+        for (int k = 0; k < 4; ++k) { if (n[k] == 0) return; m[k] /= n[k]; }
+        const Eigen::Vector2d d = (m[3] - m[0]).head<2>();
+        const double net = d.norm(), el = m[3].z() - m[0].z();
+        bool ok = net >= std::max(0.5 * speed, dynamic_speed_thresh_) * el;
+        for (int k = 1; k < 4; ++k) ok = ok && (m[k] - m[k - 1]).head<2>().dot(d) >= net * net / 6.0;
+        tr.natural = ok ? 1 : 0;
     }
 
     double pointCloudVoteRatio(const std::vector<Eigen::Vector3f>& curr, const std::vector<Eigen::Vector3f>& prev,
@@ -2748,6 +2801,7 @@ private:
         std::vector<Eigen::Vector3d> predicted_pos;
         for (auto& [id, tr] : tracks_) {
             if (coast_needs_motion_) tr.state_before = tr.kf.x_;
+            if (coast_no_acc_ && tr.unmatched_streak > 0) tr.kf.x_.segment<3>(6).setZero();
             tr.kf.predict(dt, q_pos_, q_vel_, q_acc_);
             track_ids.push_back(id);
             predicted_pos.push_back(tr.kf.pos());
@@ -3474,9 +3528,11 @@ private:
             tr.prev_points = pit != points_by_det.end() ? pit->second : std::vector<Eigen::Vector3f>{};
             tr.prev_points_reduced = pts_reduced;
             if (dbg_csv_ || point_shift_min_frac_ > 0.0) pointSurfaceShift(tr, pit != points_by_det.end() ? &pit->second : nullptr, stamp);
+            if (dbg_csv_ || point_shift_long_natural_ || dynamic_natural_) naturalMotion(tr, d.bbox.center.position.x, d.bbox.center.position.y, speed, stamp);
             const bool point_shift_evidence = point_shift_min_frac_ > 0.0 && tr.dbg_pm_frac >= point_shift_min_frac_;
             const bool point_shift_vetoed = point_shift_veto_ && point_shift_min_frac_ > 0.0 && tr.dbg_pm_frac >= 0.0 &&
-                                            tr.dbg_pm_frac < point_shift_min_frac_;
+                                            tr.dbg_pm_frac < point_shift_min_frac_ &&
+                                            !(tr.pm_long_moved && (!point_shift_long_natural_ || tr.natural == 1));
 
             // Disocclusion-artifact check (not from v1, see isDisocclusionArtifact()'s own comment) — if this
             // tick's position reads as "the wall behind where some OTHER track recently was, now visible",
@@ -3519,7 +3575,7 @@ private:
             tr.dbg_cons_ok = left_ok || !tr.dbg_left_ok;
             const bool motion_evidence = left_ok &&
                 ((classified_now && !large) ? speed_ok
-                 : (speed_ok && !(point_shift_vetoed && !(point_shift_veto_unclassified_only_ && classified_now)) &&
+                 : (speed_ok && !(dynamic_natural_ && !classified_now && tr.natural == 0) && !(point_shift_vetoed && !(point_shift_veto_unclassified_only_ && classified_now)) &&
                     (kf_vel_confident || (point_shift_min_frac_ > 0.0 && !point_shift_veto_ ? point_shift_evidence : point_vote_evidence))));
             // Disocclusion only gates the UNCLASSIFIED (PATH3) case — see this check's own first attempt at
             // scoping (only an actively-moving OTHER track counts at all) and the comment above on why PATH1/
@@ -4709,14 +4765,14 @@ private:
         if (!dbg_csv_) return;
         const Eigen::Vector3d p = tr.kf.pos();
         std::fprintf(dbg_csv_, "%.3f,%d,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%d,%.2f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%s,%s,%.2f,%.2f,%.2f,"
-                               "%.2f,%d,%d,%d,%d,%.3f,%.2f,%.2f,%d,%.2f,%d\n",
+                               "%.2f,%d,%d,%d,%d,%.3f,%.2f,%.2f,%d,%.2f,%d,%d,%d\n",
             h.stamp.sec + h.stamp.nanosec * 1e-9, id, p.x(), p.y(), tr.last_obs.x, tr.last_obs.y, tr.confirmed ? 1 : 0,
             matched ? 1 : 0, tr.hits, tr.missed_in_a_row, planarSpeed(tr.kf.vel()), tr.dynamic_ticks, confirm_ticks,
             tr.dbg_speed_ok, tr.dbg_kf_conf, tr.dbg_vote, tr.dbg_disocc, size_ok ? 1 : 0, sticky,
             insideAnyCameraFov(p) ? 1 : 0, tr.best_class.empty() ? "-" : tr.best_class.c_str(), status,
             tr.size.x, tr.size.y, tr.size.z,
             tr.dbg_vote_ratio, tr.dbg_left_ok ? 1 : 0, tr.dbg_cons_ok ? 1 : 0, tr.large_travel ? 1 : 0,
-            tr.dbg_motion_ev ? 1 : 0, tr.dbg_pm_dist, tr.dbg_pm_dt, tr.dbg_pm_frac, tr.dbg_pm_n, tr.dbg_free, tr.free_ticks);
+            tr.dbg_motion_ev ? 1 : 0, tr.dbg_pm_dist, tr.dbg_pm_dt, tr.dbg_pm_frac, tr.dbg_pm_n, tr.dbg_free, tr.free_ticks, tr.pm_long_moved ? 1 : 0, tr.natural);
     }
     Eigen::Vector3d dynamic_target_size_{0.5, 0.5, 1.7}, dynamic_size_tolerance_{0.8, 0.8, 1.0};
     std::string fused_clusters_topic_;
@@ -4725,6 +4781,9 @@ private:
     double point_vote_max_age_{0.5};
     mutable long clusters_stamp_match_{0}, clusters_stamp_mismatch_{0};
     double point_shift_min_frac_{-1.0};
+    double point_shift_long_sec_{0.0};   // track_point_shift_long_sec
+    double natural_window_{2.0};
+    bool point_shift_long_natural_{false}, dynamic_natural_{false};
     bool point_shift_lifts_cons_{false}, point_shift_lifts_disocc_{false}, decay_fresh_only_{false}, point_shift_veto_{false};
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_clusters_, sub_thin_;
     sensor_msgs::msg::PointCloud2::ConstSharedPtr latest_thin_;
@@ -4971,7 +5030,7 @@ private:
     size_t anchor_carrier_left_{0}, anchor_carrier_blocked_{0};
     int class_anchor_min_votes_{2};
     double class_rec_min_share_{0.0};
-    bool coast_needs_motion_{false};
+    bool coast_needs_motion_{false}, coast_no_acc_{false};
     size_t coast_held_{0};
     bool stay_if_occupied_{false};
     size_t stay_refused_{0};
