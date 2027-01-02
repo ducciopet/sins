@@ -489,6 +489,10 @@ struct Track {
     // FOV-aware semantic decay state (v1: nonYoloInFovStreak_ / yoloXWidth_ / yoloYWidth_ / yoloBaseMismatchStreak_
     // — see decaySemanticEvidence()'s own comment and the file header's SEMANTIC DECAY section).
     int non_yolo_in_fov_streak = 0;
+    // diagnostics only (track_debug_csv, track_debug_pd): where the class came from, this scan's evidence, why and when it was last lost
+    const char *cls_from = "-", *cls_ev = "-", *cls_lost = "-", *motion_pd_lost = "-";
+    double cls_lost_stamp = -1.0;
+    int class_seen = 0;                        // track_class_carry_min_seen: scans with a YOLO box while it carried a class
     int looks = 0;                             // track_class_recognition_min_share: images with this object in view...
     std::map<std::string, int> look_hits;      // ...and in how many YOLO had a box of that kind on it
     // MOTION-EARNED PD: published-dynamic ticks of a track that never had a class, and whether that history has
@@ -571,6 +575,7 @@ struct ClassGrave {
     geometry_msgs::msg::Vector3 size;
     std::string cls;
     int id;
+    int class_seen = 0;
 };
 
 // Kuhn's algorithm augmenting-path search — mirrors jo_detector's own tryAugmentDetectionMatch/
@@ -1180,7 +1185,8 @@ public:
                 if (dbg_csv_) setvbuf(dbg_csv_, nullptr, _IOLBF, 0);
                 if (dbg_csv_) std::fprintf(dbg_csv_, "t,id,x,y,ox,oy,confirmed,matched,hits,missed,speed,dyn_ticks,confirm_ticks,"
                                                      "speed_ok,kf_conf,vote,disocc,size_ok,sticky,fov,cls,status,sx,sy,sz,"
-                                                     "vote_ratio,left_ok,cons_ok,large_travel,motion_ev,pm_dist,pm_dt,pm_frac,pm_n,free,free_ticks,long_moved,natural\n");
+                                                     "vote_ratio,left_ok,cons_ok,large_travel,motion_ev,pm_dist,pm_dt,pm_frac,pm_n,free,free_ticks,long_moved,natural,"
+                                                     "cls_from,cls_ev,cls_seen,cls_lost,lost_ago,pending,motion_ticks,motion_pd,motion_pd_lost,why\n");
             }
         }
         track_stationary_max_ticks_ = declare_parameter<int>("track_stationary_max_ticks", 50);
@@ -1255,6 +1261,10 @@ public:
         // looks on, with fewer hits than this share: the place neither holds nor gives the class (its memory there is void), and an object
         // leaving the image without evidence loses it. Fewer looks: as before.
         class_rec_min_share_ = declare_parameter<double>("track_class_recognition_min_share", 0.0);
+        // track_class_carry_min_seen (default 0 = off; 2/1/2027): in the images a class that YOLO does not confirm is cleared after
+        // track_max_non_yolo_in_fov_frames scans, out of them nothing can clear it any more. So an object leaves the images with its class
+        // only if at least this many scans gave it a YOLO box: one or two boxes of somebody else would otherwise last until the track dies.
+        class_carry_min_seen_ = declare_parameter<int>("track_class_carry_min_seen", 0);
         // track_coast_needs_motion (default false; 30/12): a track not seen is carried on with its KF velocity. On a still object seen in pieces
         // that velocity is the slide of the box centre, not a motion: a parked truck seen three times, then hidden behind another track (its misses
         // do not count), was carried 10 m in 7 s and matched to foliage there. True: an unseen confirmed track is carried on only if its motion is proven,
@@ -1343,6 +1353,10 @@ public:
         // Class ownership guard (see the association loop): a detection carrying a class is kept from any
         // unclassified track that scores it lower than the best track already classified with that class.
         class_ownership_ = declare_parameter<bool>("track_class_ownership", true);
+        // Diagnostics, output only (default false): the reason of every label in the marker text and, in the periodic log, how many per reason.
+        // The same word is the last column of track_debug_csv, for every track and scan. See whyStatus().
+        debug_pd_ = declare_parameter<bool>("track_debug_pd", false);
+        followed_ownership_ = declare_parameter<bool>("track_followed_ownership", false);   // see its own block in onFused()
 
         // Velocity-direction gate + soft penalty (v1: computeVelocityDirectionError/passesVelocityDirectionGate),
         // ported per explicit request — a candidate whose IMPLIED motion (from the track's last raw observation
@@ -2213,7 +2227,9 @@ private:
         }
         if (!heir) return;
         heir->best_class = cls;
+        heir->cls_from = "handover";
         heir->class_votes[cls] = 1;
+        if (const auto f = tracks_.find(from_id); f != tracks_.end()) heir->class_seen = std::max(heir->class_seen, f->second.class_seen);
         heir->confirmed = true;  // a classified track confirms on its first classified hit anyway
         heir->heir_of = -1;
         RCLCPP_INFO(get_logger(), "track #%d: inherited class '%s' from track #%d (identity swap: #%d gave the class up)",
@@ -2222,6 +2238,8 @@ private:
 
     // A track that may move even when still: semantic evidence of a dynamic class, or motion-earned PD.
     bool potentiallyDynamic(const Track& tr) const { return (isDynamicClass(tr.best_class) && tr.doubt_height <= 0.0) || (tr.motion_pd && (tr.best_class.empty() || !motion_pd_through_class_)); }
+
+    void noteLost(Track& tr, const char* why) const { tr.cls_lost = why; tr.cls_lost_stamp = last_stamp_; tr.cls_from = "-"; }
 
     void decaySemanticEvidence(int id, Track& tr, const std::string& det_class_this_tick,
                                const vision_msgs::msg::BoundingBox3D::_size_type& det_size, int det_track_id,
@@ -2236,6 +2254,7 @@ private:
                 insideAnyCameraFov(tr.kf.pos(), decay_fov_border_frac_, false, &v_img)) {
                 if (++tr.motion_pd_fov_streak >= max_non_yolo_in_fov_frames_) {
                     tr.motion_pd = false;
+                    tr.motion_pd_lost = "in_view_no_yolo";
                     tr.motion_pd_fov_streak = 0;
                     if (debug_lifecycle_)
                         RCLCPP_INFO(get_logger(), "[lifecycle] track #%d: motion-earned PD revoked (in FOV, no YOLO)", id);
@@ -2273,6 +2292,7 @@ private:
         } else if (inside_fov && det_class_this_tick.empty()) {
             if (++tr.non_yolo_in_fov_streak >= decay_limit) {
                 tr.best_class.clear();
+                noteLost(tr, in_reliable_fov ? "in_view_no_yolo" : "border_no_yolo");
                 tr.class_votes.clear();
                 tr.pending_class.clear();
                 tr.pending_class_ticks = 0;
@@ -2293,14 +2313,21 @@ private:
         }
         // out of the images nothing can clear a class any more: one that YOLO hardly ever recognised does not go there
         // (no handover: the class itself is not believed, no identity swap)
-        if (!inside_fov && det_class_this_tick.empty() && poorlyRecognised(tr, tr.best_class)) {
+        const bool too_few = class_carry_min_seen_ > 0 && tr.class_seen < class_carry_min_seen_;   // see track_class_carry_min_seen
+        if (!inside_fov && det_class_this_tick.empty() && (too_few || poorlyRecognised(tr, tr.best_class))) {
             tr.best_class.clear();
+            noteLost(tr, too_few ? "out_of_view_few_boxes" : "out_of_view_rarely_recognised");
             tr.class_votes.clear();
             tr.pending_class.clear();
             tr.pending_class_ticks = 0;
             tr.yolo_base_mismatch_streak = 0;
             tr.yolo_x_width = tr.yolo_y_width = 0.0;
             tr.last_yolo_track_id = -1;
+            if (too_few) {
+                ++class_carry_cleared_;
+                RCLCPP_INFO(get_logger(), "track #%d: cleared class '%s' out of the images: a YOLO box in %d scans only", id, cleared_class.c_str(), tr.class_seen);
+                return;
+            }
             ++class_rec_cleared_;
             RCLCPP_INFO(get_logger(), "track #%d: cleared class '%s' out of the images: recognised in %d of %d looks", id,
                         cleared_class.c_str(), tr.look_hits[objectKind(cleared_class)], tr.looks);
@@ -2363,6 +2390,7 @@ private:
             if (grew || shrank) {
                 if (++tr.yolo_base_mismatch_streak >= max_yolo_base_mismatch_frames_) {
                     tr.best_class.clear();
+                    noteLost(tr, grew ? "box_grew" : "box_shrank");
                     tr.class_votes.clear();
                     tr.pending_class.clear();
                     tr.pending_class_ticks = 0;
@@ -2462,6 +2490,7 @@ private:
             tr.pending_class_ticks = 0;
             tr.pending_strong_ticks = 0;
         }
+        if (tr.best_class.empty()) tr.cls_from = strong ? "leaf" : "projection";
         const int votes = ++tr.class_votes[cls];
         if (tr.best_class.empty() || votes > tr.class_votes[tr.best_class]) tr.best_class = cls;
     }
@@ -2642,7 +2671,7 @@ private:
             const bool piece = vehicleFootprint(h, hl, hw, ux, uy) && std::max(tr.size.x, tr.size.y) < 0.6 * 2.0 * hl;
             Track& loser = (piece || tr.hits <= h.hits) ? tr : h;
             Track& keeper = (&loser == &tr) ? h : tr;
-            if (keeper.best_class.empty() && !loser.best_class.empty()) { keeper.best_class = loser.best_class; keeper.class_votes = loser.class_votes; }
+            if (keeper.best_class.empty() && !loser.best_class.empty()) { keeper.best_class = loser.best_class; keeper.cls_from = "duplicate"; keeper.class_votes = loser.class_votes; keeper.class_seen = std::max(keeper.class_seen, loser.class_seen); }
             loser.retired = true; loser.missed_in_a_row = 1 << 20;
             ++veh_mem_retired_;
             if (debug_lifecycle_)
@@ -2769,6 +2798,15 @@ private:
                         class_anchors_.size(), anchor_carrier_left_, anchor_carrier_blocked_);
         if (projection_person_max_height_ > 0.0)
             RCLCPP_INFO(get_logger(), "projection: %zu times a person box refused as too tall for the range (total)", projection_too_tall_);
+        if (debug_pd_) {
+            std::string w;
+            for (const auto& [k, n] : why_count_) w += " " + k + "=" + std::to_string(n);
+            RCLCPP_INFO(get_logger(), "labels published, by reason (total):%s", w.c_str());
+        }
+        if (followed_ownership_)
+            RCLCPP_INFO(get_logger(), "followed ownership: %zu candidate pairs refused, the box belongs to a track that may move (total)", followed_refused_);
+        if (class_carry_min_seen_ > 0)
+            RCLCPP_INFO(get_logger(), "class carry: %zu classes cleared on leaving the images, too few YOLO boxes (total)", class_carry_cleared_);
         if (class_rec_min_share_ > 0.0)
             RCLCPP_INFO(get_logger(), "class recognition: memory of the place refused %zu times, class cleared on leaving the image %zu (total)",
                         class_rec_refused_, class_rec_cleared_);
@@ -3140,6 +3178,30 @@ private:
                 const auto it = best_owner.find(c.det);
                 if (it != best_owner.end() && tracks_.at(track_ids[c.track]).best_class.empty() && c.score < it->second) {
                     noteReject(c.track, c.det, "class_owner");
+                    continue;
+                }
+                candidates[k++] = c;
+            }
+            candidates.resize(k);
+        }
+        // The same guard for a box without a class (track_followed_ownership). Out of the images no box ever carries one, so a person
+        // followed there was not protected: a track without a class, often unseen for a while, took the box of a person whose own track lay
+        // on it, only because the assignment first maximises the number of pairs. Owner = a track that may move (class or motion-earned PD),
+        // matched in the previous scan. Rivals that may not move themselves and score the box lower do not get it.
+        if (followed_ownership_) {
+            std::map<size_t, double> owner;
+            for (const auto& c : candidates) {
+                const Track& t = tracks_.at(track_ids[c.track]);
+                if (stamp - t.last_obs_stamp > 1.5 * dt || !potentiallyDynamic(t)) continue;   // (missed_in_a_row does not count occluded scans)
+                auto it = owner.find(c.det);
+                if (it == owner.end() || c.score > it->second) owner[c.det] = c.score;
+            }
+            size_t k = 0;
+            for (const auto& c : candidates) {
+                const auto it = owner.find(c.det);
+                if (it != owner.end() && c.score < it->second && !potentiallyDynamic(tracks_.at(track_ids[c.track]))) {
+                    ++followed_refused_;
+                    noteReject(c.track, c.det, "followed_owner");
                     continue;
                 }
                 candidates[k++] = c;
@@ -3563,9 +3625,13 @@ private:
                     tr.last_obs.x, tr.last_obs.y, tr.last_obs.z, tr.size.x, tr.size.y, tr.size.z);
             }
             if (class_rec_min_share_ > 0.0) countLook(tr, stamp);
+            if (!eff_class.empty() && !tr.best_class.empty()) ++tr.class_seen;
             {
                 // an active still-object anchor counts as this tick's class evidence (see track_class_anchor_ttl)
                 const std::string anchored = classAnchor(tr, eff_class, had_depth_class, stamp);
+                tr.cls_ev = had_depth_class ? "leaf" : !eff_class.empty() ? "projection" : !anchored.empty() ? "anchor" : "none";
+                if (debug_lifecycle_ && !tr.best_class.empty())
+                    RCLCPP_INFO(get_logger(), "[lifecycle] evidence #%d t=%.3f src=%s", track_ids[ti], stamp, tr.cls_ev);
                 decaySemanticEvidence(track_ids[ti], tr, eff_class.empty() ? anchored : eff_class, d.bbox.size,
                                       det_track_id, detectionMask(d) != "L");
             }
@@ -3936,7 +4002,9 @@ private:
                     tr.pub_dynamic = true;
                     if (inherit_class_ && tr.best_class.empty() && isDynamicClass(src->best_class)) {
                         tr.best_class = src->best_class;
+                        tr.cls_from = "inherited";
                         tr.class_votes = src->class_votes;
+                        tr.class_seen = std::max(tr.class_seen, src->class_seen);
                         tr.height_hist = src->height_hist;
                         tr.doubt_height = src->doubt_height;
                         ++inherit_class_count_;
@@ -4008,7 +4076,9 @@ private:
                     const std::string cls = donor ? donor->best_class : gdonor->cls;
                     const int src_id = donor ? donor->id : gdonor->id;
                     tr.best_class = cls;
+                    tr.cls_from = "exit_heir";
                     tr.class_votes[cls] = 1;
+                    tr.class_seen = std::max(tr.class_seen, donor ? donor->class_seen : gdonor->class_seen);
                     ++exit_class_heirs_;
                     RCLCPP_INFO(get_logger(), "exit class heir: #%d inherits class '%s' from %s #%d (%.2f m)", tr.id,
                                     cls.c_str(), donor ? "unmatched" : "dead", src_id, best);
@@ -4039,7 +4109,7 @@ private:
                 it->second.confirmed) {
                 const auto& lo = it->second.last_obs;
                 class_graves_.push_back(ClassGrave{it->second.last_obs_stamp, Eigen::Vector3d(lo.x, lo.y, lo.z), it->second.size,
-                                                   it->second.best_class, it->first});
+                                                   it->second.best_class, it->first, it->second.class_seen});
             }
             if (dead && isDynamicClass(it->second.best_class)) {
                 const int dead_id = it->first;
@@ -4298,6 +4368,7 @@ private:
             const bool potentially_dynamic = !dynamic && potentiallyDynamic(tr);
             const char* status = dynamic ? "dynamic" : (potentially_dynamic ? "potentially_dynamic" : "static");
             dbgCsv(header, id, tr, !coasting, confirm_ticks, sticky_count, dbg_size_ok, coasting ? "coasting_pub" : status);
+            if (debug_pd_) ++why_count_[whyStatus(tr, coasting ? "coasting_pub" : status)];
 
             vision_msgs::msg::Detection3D d;
             d.header = arr.header;
@@ -4755,7 +4826,7 @@ private:
         char buf[96];
         if (tr.best_class.empty()) std::snprintf(buf, sizeof(buf), "#%d [%s] %.1fm/s", id, tag, speed);
         else std::snprintf(buf, sizeof(buf), "#%d [%s] %s %.1fm/s", id, tag, tr.best_class.c_str(), speed);
-        label.text = buf;
+        label.text = debug_pd_ ? std::string(buf) + "\n" + whyStatus(tr, dynamic ? "dynamic" : potentially_dynamic ? "potentially_dynamic" : "static") : std::string(buf);
         out.markers.push_back(label);
     }
 
@@ -4830,6 +4901,10 @@ private:
     double class_continuity_weight_{0.5};
     double camera_fragment_dist_{0.6};
     bool class_ownership_{true};
+    bool followed_ownership_{false};
+    bool debug_pd_{false};                       // track_debug_pd
+    std::map<std::string, size_t> why_count_;
+    size_t followed_refused_{0};
     double match_veldir_weight_{0.12};
     double max_veldir_error_unconfirmed_{1.20}, max_veldir_error_confirmed_{2.50}, max_veldir_error_relaxed_{3.00};
     double outside_fov_max_match_dist_{3.5}, outside_fov_max_match_speed_{4.0}, outside_fov_max_size_diff_{1.2};
@@ -4852,14 +4927,33 @@ private:
         if (!dbg_csv_) return;
         const Eigen::Vector3d p = tr.kf.pos();
         std::fprintf(dbg_csv_, "%.3f,%d,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%d,%.2f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%s,%s,%.2f,%.2f,%.2f,"
-                               "%.2f,%d,%d,%d,%d,%.3f,%.2f,%.2f,%d,%.2f,%d,%d,%d\n",
+                               "%.2f,%d,%d,%d,%d,%.3f,%.2f,%.2f,%d,%.2f,%d,%d,%d,%s,%s,%d,%s,%.1f,%d,%d,%d,%s,%s\n",
             h.stamp.sec + h.stamp.nanosec * 1e-9, id, p.x(), p.y(), tr.last_obs.x, tr.last_obs.y, tr.confirmed ? 1 : 0,
             matched ? 1 : 0, tr.hits, tr.missed_in_a_row, planarSpeed(tr.kf.vel()), tr.dynamic_ticks, confirm_ticks,
             tr.dbg_speed_ok, tr.dbg_kf_conf, tr.dbg_vote, tr.dbg_disocc, size_ok ? 1 : 0, sticky,
             insideAnyCameraFov(p) ? 1 : 0, tr.best_class.empty() ? "-" : tr.best_class.c_str(), status,
             tr.size.x, tr.size.y, tr.size.z,
             tr.dbg_vote_ratio, tr.dbg_left_ok ? 1 : 0, tr.dbg_cons_ok ? 1 : 0, tr.large_travel ? 1 : 0,
-            tr.dbg_motion_ev ? 1 : 0, tr.dbg_pm_dist, tr.dbg_pm_dt, tr.dbg_pm_frac, tr.dbg_pm_n, tr.dbg_free, tr.free_ticks, tr.pm_long_moved ? 1 : 0, tr.natural);
+            tr.dbg_motion_ev ? 1 : 0, tr.dbg_pm_dist, tr.dbg_pm_dt, tr.dbg_pm_frac, tr.dbg_pm_n, tr.dbg_free, tr.free_ticks, tr.pm_long_moved ? 1 : 0, tr.natural,
+            tr.cls_from, matched ? tr.cls_ev : "-", tr.class_seen, tr.cls_lost,
+            tr.cls_lost_stamp < 0.0 ? -1.0 : h.stamp.sec + h.stamp.nanosec * 1e-9 - tr.cls_lost_stamp,
+            tr.pending_class.empty() ? 0 : tr.pending_class_ticks, tr.motion_dynamic_ticks, tr.motion_pd ? 1 : 0, tr.motion_pd_lost, whyStatus(tr, status));
+    }
+    // What the label of this scan rests on, one word. D: dynamic. PD: class_<where it came from> or motion. Not PD: the evidence that is missing.
+    const char* whyStatus(const Track& tr, const char* status) const {
+        const std::string st = status;
+        if (st == "dynamic") return tr.best_class.empty() ? "D_motion_only" : "D_with_class";
+        if (st == "potentially_dynamic" || (st == "coasting_pub" && potentiallyDynamic(tr))) {
+            if (!isDynamicClass(tr.best_class) || tr.doubt_height > 0.0) return "PD_motion";
+            const std::string f = tr.cls_from;
+            return f == "leaf" ? "PD_class_leaf" : f == "projection" ? "PD_class_projection" : f == "anchor" ? "PD_class_anchor" : f == "handover" ? "PD_class_handover" : "PD_class_passed";
+        }
+        if (st != "static" && st != "suppressed") return status;
+        if (!tr.best_class.empty()) return isDynamicClass(tr.best_class) ? "S_class_doubted" : "S_class_not_movable";
+        if (tr.cls_lost_stamp >= 0.0) return tr.cls_lost;                       // had a class and lost it: why
+        if (std::string(tr.motion_pd_lost) != "-") return "S_motion_pd_revoked";
+        if (!tr.pending_class.empty()) return "S_class_pending";
+        return tr.motion_dynamic_ticks > 0 ? "S_never_class_short_motion" : "S_never_class_never_moved";
     }
     Eigen::Vector3d dynamic_target_size_{0.5, 0.5, 1.7}, dynamic_size_tolerance_{0.8, 0.8, 1.0};
     std::string fused_clusters_topic_;
@@ -5120,6 +5214,8 @@ private:
     size_t anchor_carrier_left_{0}, anchor_carrier_blocked_{0};
     int class_anchor_min_votes_{2};
     double class_rec_min_share_{0.0};
+    int class_carry_min_seen_{0};
+    size_t class_carry_cleared_{0};
     bool coast_needs_motion_{false}, coast_no_acc_{false}, kf_cv_{false};
     size_t coast_held_{0};
     bool inherit_class_{false};
@@ -5233,7 +5329,9 @@ private:
         if (const auto mh = class_min_height_.find(best->cls); mh != class_min_height_.end() && tr.size.z < mh->second)
             return std::string();
         if (tr.best_class.empty()) {
+            tr.class_seen = std::max(tr.class_seen, best->votes);
             tr.best_class = best->cls;
+            tr.cls_from = "anchor";
             tr.class_votes[best->cls] = std::max(tr.class_votes[best->cls], 1);
             tr.confirmed = true;
             tr.pending_class.clear();
