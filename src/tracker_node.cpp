@@ -456,6 +456,7 @@ struct Track {
     std::deque<std::array<double, 3>> nat_hist;   // (stamp, x, y) of the observed centre, last track_natural_motion_window s
     double nat_first = -1.0;  // stamp of its first entry ever
     std::deque<std::array<double, 2>> height_hist;   // (stamp, box height) of the last second seen (track_class_doubt_low_return)
+    int natural_streak = 0;   // matched scans in a row with a natural motion
     double doubt_height = -1.0;   // > 0: came back under half of this height, the class does not count until it is back to half
     int natural = -1;         // naturalMotion(): 1 natural, 0 not, -1 cannot tell
     int free_ticks = 0;       // track_free_before_share: consecutive ticks on which the place was seen empty before the object came
@@ -843,6 +844,10 @@ public:
         // (~14 deg) is several metres wide at 10-20 m and, in a crowd, blocks any person walking behind another.
         disocclusion_lateral_margin_ = declare_parameter<double>("track_disocclusion_lateral_margin", -1.0);
         // true: a track matched on the previous tick is never a disocclusion artifact (it was visible, not hidden)
+        // track_disocclusion_natural_lift (default false; 1/1/2027): a runner tracked at 3.8 m/s was held static for 5 s. True: the check is lifted for a
+        // track whose motion has been natural (naturalMotion) on every matched scan for as long as the trail the check remembers
+        // (track_disocclusion_pos_hist_window): what a passer-by has just uncovered cannot have been advancing by itself all that time.
+        disocc_natural_lift_ = declare_parameter<bool>("track_disocclusion_natural_lift", false);
         disocclusion_require_unseen_ = declare_parameter<bool>("track_disocclusion_require_unseen", false);
         // [m] < 0 = no innovation condition on the rule above
         disocclusion_seen_max_innov_ = declare_parameter<double>("track_disocclusion_seen_max_innovation", -1.0);
@@ -1476,6 +1481,9 @@ public:
         // yolo2d_image_offset (default false; 30/12): the 2D detections are taken at stamp + the camera's time offset in use in the preprocessing
         // (/sins/<camera>/image_time_offset, needs its yolo_leaf_sync_image_offset), not at a stamp known to be wrong.
         yolo2d_image_offset_ = declare_parameter<bool>("yolo2d_image_offset", false);
+        // 0 = off. A YOLO person box is no candidate for an object at whose range that person would be taller than this [m]:
+        // the box belongs to someone nearer and the object is only behind him. A box cut by the image edge looks shorter, never taller.
+        projection_person_max_height_ = declare_parameter<double>("track_projection_person_max_height", 0.0);
         yolo2d_min_iou_ = declare_parameter<double>("yolo2d_min_iou", 0.2);  // min IoU between the box's PROJECTED footprint and a YOLO box — see pixelCandidates()'s own comment
 
         cams_.reserve(camera_names_.size());  // each camera's subscription callback captures &cams_.back() below —
@@ -2174,6 +2182,11 @@ private:
                 const double uni = std::max(0.0, ax1 - ax0) * std::max(0.0, ay1 - ay0) +
                                    std::max(0.0, bx1 - bx0) * std::max(0.0, by1 - by0) - inter;
                 const double iou = uni > 1e-6 ? inter / uni : 0.0;
+                if (iou >= yolo2d_min_iou_ && projection_person_max_height_ > 0.0 && d2.results[0].hypothesis.class_id == "person" &&
+                    d2.bbox.size_y * (T_cg * (c + back)).z() / cam.fy > projection_person_max_height_) {
+                    ++projection_too_tall_;
+                    continue;
+                }
                 if (iou >= yolo2d_min_iou_)
                     out.push_back({static_cast<int>(ci), di2, iou, d2.results[0].hypothesis.class_id});
             }
@@ -2754,6 +2767,8 @@ private:
         if (class_anchor_carrier_)
             RCLCPP_INFO(get_logger(), "class anchors: %zu, erased as the carrier left %zu, transfers blocked by a live carrier %zu (total)",
                         class_anchors_.size(), anchor_carrier_left_, anchor_carrier_blocked_);
+        if (projection_person_max_height_ > 0.0)
+            RCLCPP_INFO(get_logger(), "projection: %zu times a person box refused as too tall for the range (total)", projection_too_tall_);
         if (class_rec_min_share_ > 0.0)
             RCLCPP_INFO(get_logger(), "class recognition: memory of the place refused %zu times, class cleared on leaving the image %zu (total)",
                         class_rec_refused_, class_rec_cleared_);
@@ -3591,7 +3606,8 @@ private:
             tr.prev_points = pit != points_by_det.end() ? pit->second : std::vector<Eigen::Vector3f>{};
             tr.prev_points_reduced = pts_reduced;
             if (dbg_csv_ || point_shift_min_frac_ > 0.0) pointSurfaceShift(tr, pit != points_by_det.end() ? &pit->second : nullptr, stamp);
-            if (dbg_csv_ || point_shift_long_natural_ || dynamic_natural_ || return_not_stood_) naturalMotion(tr, d.bbox.center.position.x, d.bbox.center.position.y, speed, stamp);
+            if (dbg_csv_ || point_shift_long_natural_ || dynamic_natural_ || return_not_stood_ || disocc_natural_lift_) naturalMotion(tr, d.bbox.center.position.x, d.bbox.center.position.y, speed, stamp);
+            tr.natural_streak = tr.natural == 1 ? tr.natural_streak + 1 : 0;
             const bool point_shift_evidence = point_shift_min_frac_ > 0.0 && tr.dbg_pm_frac >= point_shift_min_frac_;
             const bool point_shift_vetoed = point_shift_veto_ && point_shift_min_frac_ > 0.0 && tr.dbg_pm_frac >= 0.0 &&
                                             tr.dbg_pm_frac < point_shift_min_frac_ &&
@@ -3766,6 +3782,7 @@ private:
                 d.bbox.size.z >= disocclusion_person_height_.first && d.bbox.size.z <= disocclusion_person_height_.second &&
                 fp >= disocclusion_person_footprint_.first && fp <= disocclusion_person_footprint_.second;
             const bool held_by_disocclusion = disocclusion && !classified_now && !had_dynamic_history && !seen_before && !travelled && !person_like &&
+                !(disocc_natural_lift_ && tr.natural_streak >= disocclusion_pos_hist_window_) &&
                                                  !(point_shift_lifts_disocc_ && point_shift_evidence) && !proven;
             // the place was seen empty before (track_free_before_share): see the parameter's own comment
             tr.dbg_free = -1.0;
@@ -4866,6 +4883,7 @@ private:
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_by_box_;
     std::string lidar_frame_;
     int disocclusion_pos_hist_window_{10};
+    bool disocc_natural_lift_{false};
     double disocclusion_min_cos_angle_{0.97}, disocclusion_min_range_margin_{0.3};
     double disocclusion_lateral_margin_{-1.0};
     bool disocclusion_require_unseen_{false};
@@ -5067,6 +5085,8 @@ private:
     std::string camera_info_topic_template_, camera_frame_template_, yolo2d_topic_template_;
     bool camera_info_frame_fallback_{true};
     double yolo2d_max_age_{0.5}, yolo2d_min_iou_{0.2};
+    double projection_person_max_height_{0.0};
+    mutable size_t projection_too_tall_{0};
     bool yolo2d_time_compensation_{false};
     std::vector<double> comp_shift_;   // diagnostic: |back-prediction| of compensated candidates [m]
     int max_non_yolo_in_fov_frames_{5};
